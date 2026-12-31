@@ -1,0 +1,1175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Roblox UI Simulator</title>
+<meta name="claude:search" content="A browser simulator for testing Roblox Luau interface scripts. Paste code into the editor, press Execute, and click, drag and type in the resulting UI on a pretend game screen, with an output console and an explorer tree.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#14161b;--panel:#1d2028;--line:#30343f;--fg:#e8eaf0;--mut:#8f96a8;--acc:#4f8cff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+#app{display:grid;grid-template-columns:minmax(300px,2fr) 3fr;grid-template-rows:auto 1fr;gap:8px;padding:8px;height:100vh;height:100dvh}
+header{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+header h1{font-size:15px;margin:0 auto 0 0}
+button,select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:7px 12px;font:inherit;cursor:pointer}
+#run{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+.col{display:flex;flex-direction:column;gap:8px;min-height:0;min-width:0}
+#editor{flex:1;min-height:0;width:100%;resize:none;background:#0f1115;color:#d7dce8;border:1px solid var(--line);border-radius:8px;padding:10px;font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre;tab-size:4}
+#view{flex:3;min-height:0;position:relative;overflow:hidden;background:#0b0d11;border:1px solid var(--line);border-radius:8px}
+#screen{position:absolute;transform-origin:0 0;overflow:hidden;background:linear-gradient(#6fa8dc 0 58%,#5f8f4e 58%);touch-action:none;user-select:none;-webkit-user-select:none;isolation:isolate}
+.sg{position:absolute;inset:0;pointer-events:none}
+.g{position:absolute;pointer-events:auto}
+.bg,.kids{position:absolute;inset:0}
+.kids{pointer-events:none;isolation:auto}
+.sizer{pointer-events:none;width:0;height:0}
+.kids.scroll{pointer-events:auto}
+.tx{position:absolute;display:flex;pointer-events:none}
+.tx span{display:block;min-width:0;flex:none}
+.tx textarea{pointer-events:auto;background:none;border:0;outline:0;padding:0;margin:0;resize:none;overflow:hidden}
+.tx textarea::placeholder{color:var(--ph)}
+#dock{flex:1.2;min-height:110px;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+#tabs{display:flex;gap:4px;padding:4px;border-bottom:1px solid var(--line)}
+#tabs button{padding:3px 10px;font-size:12px}
+#tabs button[aria-pressed=true]{border-color:var(--acc)}
+#out,#tree{flex:1;overflow:auto;padding:6px 10px;font:12px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.err{color:#ff7b7b}.warn{color:#ffc857}.info{color:var(--mut)}
+#toasts{position:absolute;right:8px;bottom:8px;display:flex;flex-direction:column;gap:6px;pointer-events:none}
+.toast{background:#000c;border-radius:8px;padding:8px 12px;max-width:240px}
+@media (max-width:760px){#app{grid-template-columns:1fr;grid-template-rows:auto auto auto;height:auto}#view{flex:none;height:56vw;min-height:200px}#editor{flex:none;height:45vh}#dock{flex:none;height:180px}header{order:-2}#stage{order:-1}}
+</style>
+<div id="app">
+<header>
+  <h1>Roblox UI Simulator</h1>
+  <select id="examples" aria-label="Load an example"><option value="">Examples…</option></select>
+  <select id="device" aria-label="Screen size"><option value="844x390">Phone 844×390</option><option value="1280x720">PC 1280×720</option><option value="1024x768">Tablet 1024×768</option><option value="1920x1080">PC 1920×1080</option></select>
+  <button id="stop">Clear</button>
+  <button id="run">▶ Execute</button>
+</header>
+<div class="col"><textarea id="editor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Luau script"></textarea></div>
+<div class="col" id="stage">
+  <div id="view"><div id="screen"></div><div id="toasts"></div></div>
+  <div id="dock"><div id="tabs"><button id="tOut" aria-pressed="true">Output</button><button id="tTree" aria-pressed="false">Explorer</button><button id="clearOut" style="margin-left:auto">Clear output</button></div><div id="out"></div><div id="tree" hidden></div></div>
+</div>
+</div>
+<script>
+/* Luau -> JavaScript compiler + runtime. Lua functions compile to generators so task.wait can yield. */
+class LuaError extends Error{constructor(v){super(String(v));this.value=v}}
+class Table{
+  constructor(){this.m=new Map();this.n=0;this.mt=undefined;this.frozen=false}
+  raw(k){return this.m.get(k)}
+  put(k,v){
+    if(this.frozen)throw new LuaError("attempt to modify a readonly table");
+    if(k===undefined||Number.isNaN(k))throw new LuaError("table index is "+(k===undefined?"nil":"NaN"));
+    if(v===undefined){this.m.delete(k);if(typeof k==='number'&&k>=1&&k<=this.n&&Number.isInteger(k))this.n=k-1}
+    else{this.m.set(k,v);if(k===this.n+1){do this.n++;while(this.m.has(this.n+1))}}
+  }
+}
+const list=a=>{const t=new Table();a.forEach((v,i)=>{if(v!==undefined)t.put(i+1,v)});return t};
+const dict=o=>{const t=new Table();for(const k in o)t.put(k,o[k]);return t};
+
+/* ---------- lexer ---------- */
+function lex(src){
+  const out=[];let i=0,line=1;const N=src.length;
+  const ops=['...','..=','//=','==','~=','<=','>=','..','::','->','+=','-=','*=','/=','%=','^=','//','+','-','*','/','%','^','#','<','>','=','(',')','{','}','[',']',';',':',',','.','?','|','&'];
+  const long=()=>{const m=/^\[(=*)\[/.exec(src.substr(i,40));if(!m)return null;const close=']'+m[1]+']';const s=i+m[0].length;const e=src.indexOf(close,s);if(e<0)throw new LuaError(line+": unfinished long string");let body=src.slice(s,e);line+=(body.match(/\n/g)||[]).length;i=e+close.length;return body.replace(/^\n/,'')};
+  const esc=()=>{const c=src[++i];i++;const map={n:'\n',t:'\t',r:'\r',a:'\x07',b:'\b',f:'\f',v:'\v','\n':'\n'};
+    if(c in map)return map[c];
+    if(/\d/.test(c)){const m=/^\d{1,3}/.exec(src.slice(i-1,i+2))[0];i+=m.length-1;return String.fromCharCode(+m)}
+    if(c==='x'){const h=src.substr(i,2);i+=2;return String.fromCharCode(parseInt(h,16))}
+    if(c==='u'){const m=/^\{([0-9a-fA-F]+)\}/.exec(src.slice(i,i+12));if(m){i+=m[0].length;return String.fromCodePoint(parseInt(m[1],16))}}
+    if(c==='z'){while(/\s/.test(src[i]))i++;return''}
+    return c};
+  while(i<N){
+    const c=src[i];
+    if(c==='\n'){line++;i++;continue}
+    if(/\s/.test(c)){i++;continue}
+    if(c==='-'&&src[i+1]==='-'){i+=2;if(long()===null){while(i<N&&src[i]!=='\n')i++}continue}
+    const push=(t,v)=>out.push({t,v,line});
+    let m;
+    if(/[A-Za-z_]/.test(c)){m=/[A-Za-z0-9_]*/y;m.lastIndex=i;const w=m.exec(src)[0];i+=w.length;
+      push(/^(and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while)$/.test(w)?w:'name',w);continue}
+    if(/\d/.test(c)||(c==='.'&&/\d/.test(src[i+1]))){
+      m=/0[xX][0-9a-fA-F_]+|0[bB][01_]+|(\d[\d_]*(\.[\d_]*)?|\.\d[\d_]*)([eE][+-]?\d+)?/y;m.lastIndex=i;const w=m.exec(src)[0];i+=w.length;push('num',Number(w.replace(/_/g,'')));continue}
+    if(c==='"'||c==="'"){let s='';i++;while(src[i]!==c){if(i>=N||src[i]==='\n')throw new LuaError(line+": unfinished string");if(src[i]==='\\')s+=esc();else s+=src[i++]}i++;push('str',s);continue}
+    if(c==='`'){let parts=[],s='';i++;while(src[i]!=='`'){if(i>=N)throw new LuaError(line+": unfinished string");
+        if(src[i]==='\\')s+=esc();else if(src[i]==='{'){let d=1,j=i+1;for(;j<N&&d;j++){const q=src[j];if(q==='{')d++;else if(q==='}')d--;else if(q==='"'||q==="'"){for(j++;j<N&&src[j]!==q;j++)if(src[j]==='\\')j++}}
+          parts.push(s,{code:src.slice(i+1,j-1)});s='';i=j}else s+=src[i++]}
+      i++;parts.push(s);push('interp',parts);continue}
+    if(c==='['){const l=long();if(l!==null){push('str',l);continue}}
+    const op=ops.find(o=>src.startsWith(o,i));
+    if(!op)throw new LuaError(line+": unexpected character '"+c+"'");
+    i+=op.length;push(op,op);
+  }
+  out.push({t:'eof',v:'<eof>',line});return out;
+}
+
+/* ---------- compiler ---------- */
+function compile(src){
+  let toks=lex(src),p=0,uid=0,scopes=[new Map()],fn={va:'$a'},loops=[];
+  const peek=(n=0)=>toks[p+n], next=()=>toks[p++];
+  const is=t=>peek().t===t, eat=t=>is(t)?(p++,true):false;
+  const fail=(msg)=>{throw new LuaError(peek().line+": "+msg)};
+  const expect=t=>{if(!is(t))fail("expected '"+t+"' near '"+(Array.isArray(peek().v)?'`':peek().v)+"'");return next()};
+  const name=()=>expect('name').v;
+  const declare=n=>{const j='l'+(++uid)+'_'+n;scopes[scopes.length-1].set(n,j);return j};
+  const lookup=n=>{for(let i=scopes.length-1;i>=0;i--)if(scopes[i].has(n))return scopes[i].get(n)};
+  const S=JSON.stringify;
+  /* types are parsed and thrown away */
+  function skipType(){eat('|');eat('&');skipSimple();while(true){if(eat('?'))continue;if(eat('|')||eat('&')){skipSimple();continue}break}}
+  function skipBalanced(o,c){let d=0;do{const t=next().t;if(t===o)d++;else if(t===c)d--;else if(t==='eof')fail("unfinished type")}while(d)}
+  function skipSimple(){
+    if(is('<'))skipBalanced('<','>');
+    if(is('(')){skipBalanced('(',')');if(eat('->'))skipRet();return}
+    if(is('{'))return skipBalanced('{','}');
+    if(eat('str')||eat('nil')||eat('true')||eat('false'))return;
+    eat('...');const n=name();if(n==='typeof'&&is('('))return skipBalanced('(',')');
+    while(eat('.'))name();if(is('<'))skipBalanced('<','>');eat('...');
+  }
+  function skipRet(){if(is('(')){skipBalanced('(',')');if(eat('->'))skipRet();else{eat('?')}}else skipType()}
+  const single=c=>({c,multi:null});
+  function explist(){const a=[expr()];while(eat(','))a.push(expr());return a}
+  const arr=a=>'['+a.map((e,i)=>i===a.length-1&&e.multi?'...'+e.multi:e.c).join(',')+']';
+  function args(){
+    if(eat('(')){const a=is(')')?[]:explist();expect(')');return arr(a)}
+    if(is('str'))return '['+S(next().v)+']';
+    if(is('{'))return '['+table().c+']';
+    fail("expected function arguments");
+  }
+  function table(){
+    expect('{');const items=[];let n=0;
+    while(!is('}')){
+      if(eat('[')){const k=expr();expect(']');expect('=');items.push(`t.put(${k.c},${expr().c});`)}
+      else if(is('name')&&peek(1).t==='='){const k=next().v;next();items.push(`t.put(${S(k)},${expr().c});`)}
+      else{const e=expr();++n;const last=is('}')||((is(',')||is(';'))&&peek(1).t==='}');
+        items.push(e.multi&&last?`{let i=${n};for(const v of ${e.multi})t.put(i++,v);}`:`t.put(${n},${e.c});`)}
+      if(!eat(',')&&!eat(';'))break;
+    }
+    expect('}');
+    return single(`(yield* (function*(t){${items.join('')}return t}).call(null,$R.T()))`.replace('(function*(t)',fn.va?'(function*(t)':'(function*(t)').replace(/\$a\b/g,'$a'));
+  }
+  function primary(){
+    let e,isCall=false;
+    if(eat('(')){e=expr().c;expect(')');e='('+e+')'}
+    else{const n=name();const l=lookup(n);e=l||`$R.gg(${S(n)})`;var bare=n,local=l}
+    let lv=bare!==undefined?{kind:'var',local,name:bare}:null;
+    while(true){
+      // a call result used as a prefix keeps only its first value
+      if(isCall&&(is('.')||is('[')||is(':')||is('(')||is('str')||is('{'))){e+='[0]';isCall=false}
+      if(eat('.')){const k=name();lv={kind:'idx',o:e,k:S(k)};e=`$R.get(${e},${S(k)})`;isCall=false}
+      else if(is('[')){next();const k=expr().c;expect(']');lv={kind:'idx',o:e,k};e=`$R.get(${e},${k})`;isCall=false}
+      else if(eat(':')){const k=name();e=`(yield* $R.method(${e},${S(k)},${args()}))`;isCall=true;lv=null}
+      else if(is('(')||is('str')||is('{')){e=`(yield* $R.call(${e},${args()}))`;isCall=true;lv=null}
+      else if(eat('::')){skipType()}
+      else break;
+    }
+    return {c:isCall?e+'[0]':e,multi:isCall?e:null,lv,call:isCall};
+  }
+  function funcbody(isMethod){
+    const saveFn=fn,saveLoops=loops;fn={va:null};loops=[];scopes.push(new Map());
+    if(is('<'))skipBalanced('<','>');
+    expect('(');const ps=[];if(isMethod)ps.push(declare('self'));
+    let va=false;
+    while(!is(')')){if(eat('...')){va=true;if(eat(':'))skipType()}else{ps.push(declare(name()));if(eat(':'))skipType()}if(!eat(','))break}
+    expect(')');if(eat(':'))skipRet();
+    const id=++uid;fn.va=va?'$v'+id:null;
+    let head=`let $t;`+ps.map((n,i)=>`let ${n}=$p[${i}];`).join('')+(va?`let $v${id}=$p.slice(${ps.length});`:'');
+    const body=block();expect('end');
+    scopes.pop();fn=saveFn;loops=saveLoops;
+    return `(function*(...$p){${head}${body}return []})`;
+  }
+  function simple(){
+    const t=peek();
+    switch(t.t){
+      case 'num':next();return single(String(t.v));
+      case 'str':next();return single(S(t.v));
+      case 'interp':{next();const out=t.v.map(x=>{if(typeof x==='string')return S(x);
+          const st=toks,sp=p;toks=lex(x.code);toks.forEach(k=>k.line=t.line);p=0;const e=expr();toks=st;p=sp;return `$R.str(${e.c})`});return single('('+out.join('+')+')')}
+      case 'nil':next();return single('undefined');
+      case 'true':case 'false':next();return single(t.t);
+      case '...':next();if(!fn.va)fail("cannot use '...' outside a vararg function");return {c:fn.va+'[0]',multi:fn.va};
+      case '{':return table();
+      case 'function':next();return single(funcbody(false));
+      case 'if':{next();const arm=()=>{const c=expr().c;expect('then');const a=expr().c;let b;if(eat('elseif'))b=arm();else{expect('else');b=expr().c}return `($R.truthy(${c})?${a}:${b})`};return single(arm())}
+      default:{const e=primary();return e}
+    }
+  }
+  const prec={or:[1,1],and:[2,2],'<':[3,3],'>':[3,3],'<=':[3,3],'>=':[3,3],'~=':[3,3],'==':[3,3],'..':[5,4],'+':[6,6],'-':[6,6],'*':[7,7],'/':[7,7],'//':[7,7],'%':[7,7],'^':[10,9]};
+  const bin={'+':'add','-':'sub','*':'mul','/':'div','//':'idiv','%':'mod','^':'pow','..':'concat','<':'lt','>':'gt','<=':'le','>=':'ge','==':'eq','~=':'ne'};
+  function expr(min=0){
+    let e;
+    if(is('not')||is('-')||is('#')){const op=next().t;const x=expr(8).c;e=single(op==='not'?`!$R.truthy(${x})`:op==='-'?`$R.unm(${x})`:`$R.len(${x})`)}
+    else{e=simple();while(eat('::'))skipType()}
+    while(prec[peek().t]&&prec[peek().t][0]>min){
+      const op=next().t,r=expr(prec[op][1]).c;
+      if(op==='and')e=single(`($t=${e.c},$t===undefined||$t===false?$t:${r})`);
+      else if(op==='or')e=single(`($t=${e.c},$t!==undefined&&$t!==false?$t:${r})`);
+      else e=single(`$R.${bin[op]}(${e.c},${r})`);
+    }
+    return e;
+  }
+  const blockEnd=()=>['end','else','elseif','until','eof'].includes(peek().t);
+  function block(){scopes.push(new Map());let s='';while(!blockEnd())s+=statement();scopes.pop();return s}
+  function loopBody(){loops.push({});const b=block();loops.pop();return b}
+  const assignTo=(lv,v)=>lv.kind==='var'?(lv.local?`${lv.local}=${v};`:`$R.sg(${S(lv.name)},${v});`):`$R.set(${lv.o},${lv.k},${v});`;
+  function statement(){
+    const t=peek(),L=`$R.line=${t.line};`;
+    if(eat(';'))return'';
+    if(eat('local')){
+      if(eat('function')){const n=declare(name());return L+`let ${n};${n}=${funcbody(false)};`}
+      const ns=[];do{ns.push(name());if(eat('<')){name();expect('>')}if(eat(':'))skipType()}while(eat(','));
+      const vals=eat('=')?explist():[];
+      const js=ns.map(declare);
+      // names are declared after the values are compiled, so "local x = x" reads the outer x
+      if(!vals.length)return L+`let ${js.join(',')};`;
+      if(ns.length===1&&vals.length===1)return L+`let ${js[0]}=${vals[0].c};`;
+      return L+`let [${js.join(',')}]=${arr(vals)};`;
+    }
+    if(eat('function')){
+      let n=name(),l=lookup(n),lv={kind:'var',local:l,name:n},e=l||`$R.gg(${S(n)})`,m=false;
+      while(is('.')||is(':')){m=next().t===':';const k=name();lv={kind:'idx',o:e,k:S(k)};e=`$R.get(${e},${S(k)})`;if(m)break}
+      return L+assignTo(lv,funcbody(m));
+    }
+    if(eat('if')){
+      const arm=()=>{const c=expr().c;expect('then');const b=block();let s=`if($R.truthy(${c})){${b}}`;
+        if(eat('elseif'))s+=`else{${arm()}}`;else{if(eat('else'))s+=`else{${block()}}`;expect('end')}return s};
+      return L+arm();
+    }
+    if(eat('while')){const c=expr().c;expect('do');const b=loopBody();expect('end');return L+`while($R.truthy(${c})){$R.tick();${b}}`}
+    if(eat('repeat')){
+      scopes.push(new Map());loops.push({repeat:++uid,used:false});let s='';while(!blockEnd())s+=statement();expect('until');const c=expr().c;const lp=loops.pop();scopes.pop();
+      if(lp.used)fail("this simulator does not support 'continue' inside repeat...until");
+      return L+`for(;;){$R.tick();${s}if($R.truthy(${c}))break;}`;
+    }
+    if(eat('do')){const b=block();expect('end');return L+`{${b}}`}
+    if(eat('for')){
+      const first=name();if(eat(':'))skipType();
+      if(eat('=')){
+        const a=expr().c;expect(',');const b=expr().c;const c=eat(',')?expr().c:'1';expect('do');
+        scopes.push(new Map());const v=declare(first);const body=loopBody();scopes.pop();expect('end');const i=++uid;
+        return L+`for(let i${i}=$R.num(${a}),e${i}=$R.num(${b}),s${i}=$R.num(${c});s${i}>0?i${i}<=e${i}:i${i}>=e${i};i${i}+=s${i}){$R.tick();let ${v}=i${i};${body}}`;
+      }
+      const ns=[first];while(eat(',')){ns.push(name());if(eat(':'))skipType()}
+      expect('in');const vals=explist();expect('do');
+      scopes.push(new Map());const js=ns.map(declare);const body=loopBody();scopes.pop();expect('end');const i=++uid;
+      return L+`{let [f${i},s${i},c${i}]=$R.iter(${arr(vals)});for(;;){$R.tick();let r${i}=yield* $R.call(f${i},[s${i},c${i}]);if(r${i}[0]===undefined)break;c${i}=r${i}[0];let [${js.join(',')}]=r${i};${body}}}`;
+    }
+    if(eat('return')){const v=blockEnd()||is(';')?[]:explist();eat(';');return L+`return ${arr(v)};`}
+    if(eat('break'))return 'break;';
+    if(t.t==='name'){
+      const n=t.v,nt=peek(1).t;
+      if(n==='continue'&&!['=','.','[','(',':',',','+=','-='].includes(nt)){next();const lp=loops[loops.length-1];if(!lp)fail("continue outside a loop");if(lp.repeat)lp.used=true;return 'continue;'}
+      if(n==='type'&&nt==='name'){next();name();if(is('<'))skipBalanced('<','>');expect('=');skipType();return''}
+      if(n==='export'&&nt==='name'){next();return''}
+    }
+    const e=primary();
+    if(is('=')||is(',')){
+      const lvs=[e.lv];while(eat(','))lvs.push(primary().lv);expect('=');const vals=explist();
+      if(lvs.some(x=>!x))fail("cannot assign to this expression");
+      if(lvs.length===1&&vals.length===1)return L+assignTo(lvs[0],vals[0].c);
+      const i=++uid;return L+`{const m${i}=${arr(vals)};${lvs.map((l,k)=>assignTo(l,`m${i}[${k}]`)).join('')}}`;
+    }
+    const cm={'+=':'add','-=':'sub','*=':'mul','/=':'div','//=':'idiv','%=':'mod','^=':'pow','..=':'concat'}[peek().t];
+    if(cm){
+      next();const v=expr().c;const lv=e.lv;if(!lv)fail("cannot assign to this expression");
+      if(lv.kind==='var')return L+assignTo(lv,`$R.${cm}(${e.c},${v})`);
+      const i=++uid;return L+`{const o${i}=${lv.o},k${i}=${lv.k};$R.set(o${i},k${i},$R.${cm}($R.get(o${i},k${i}),${v}));}`;
+    }
+    if(!e.call)fail("incomplete statement near '"+peek().v+"'");
+    return L+e.multi+';';
+  }
+  fn.va='$a';
+  let body='';while(!is('eof')){if(blockEnd())fail("unexpected '"+peek().v+"'");body+=statement()}
+  const GF=Object.getPrototypeOf(function*(){}).constructor;
+  return new GF('$R','...$a','let $t;'+body+'return []');
+}
+/* ---------- runtime core ---------- */
+const isGen=r=>r&&typeof r.next==='function'&&typeof r.throw==='function';
+let budgetStart=performance.now(),ops=0;
+const R={line:0,T:()=>new Table(),G:new Map(),
+  truthy:v=>v!==undefined&&v!==false,
+  tick(){if((++ops&1023)===0&&performance.now()-budgetStart>3000){throw new LuaError("script timeout: add task.wait() inside long loops")}},
+  gg:n=>R.G.get(n), sg:(n,v)=>{v===undefined?R.G.delete(n):R.G.set(n,v)},
+  type(v){if(v===undefined)return'nil';if(v instanceof Table)return'table';if(typeof v==='function')return'function';if(v instanceof Thread)return'thread';if(typeof v==='object')return'userdata';return typeof v},
+  meta(v,n){return v instanceof Table&&v.mt?v.mt.raw(n):undefined},
+  sync(f,a){const g=R.call(f,a);const r=g.next();if(!r.done)throw new LuaError("attempt to yield inside a metamethod or callback");return r.value},
+  *call(f,a){
+    if(typeof f!=='function'){const c=R.meta(f,'__call');if(c)return yield* R.call(c,[f,...a]);throw new LuaError("attempt to call a "+R.type(f)+" value")}
+    let r=f(...a);if(isGen(r))r=yield* r;
+    return r===undefined?[]:Array.isArray(r)?r:[r];
+  },
+  *method(o,k,a){const f=R.get(o,k);if(f===undefined)throw new LuaError("attempt to call missing method '"+k+"' of "+R.type(o));return yield* R.call(f,[o,...a])},
+  get(o,k){
+    if(o instanceof Table){const v=o.m.get(k);if(v!==undefined||!o.mt)return v;const i=o.mt.raw('__index');if(i===undefined)return;return typeof i==='function'?R.sync(i,[o,k])[0]:R.get(i,k)}
+    if(typeof o==='string'){return R.G.get('string').raw(k)}
+    if(o&&o.lget)return o.lget(k);
+    throw new LuaError("attempt to index "+R.type(o)+" with '"+R.str(k)+"'");
+  },
+  set(o,k,v){
+    if(o instanceof Table){if(o.mt&&!o.m.has(k)){const n=o.mt.raw('__newindex');if(n!==undefined){typeof n==='function'?R.sync(n,[o,k,v]):R.set(n,k,v);return}}o.put(k,v);return}
+    if(o&&o.lset)return o.lset(k,v);
+    throw new LuaError("attempt to index "+R.type(o)+" with '"+R.str(k)+"'");
+  },
+  str(v){
+    if(v===undefined)return'nil';if(typeof v==='number'){if(v===Infinity)return'inf';if(v===-Infinity)return'-inf';if(v!==v)return'nan';return Number.isInteger(v)?String(v):String(+v.toPrecision(14))}
+    if(typeof v==='string'||typeof v==='boolean')return String(v);
+    const m=R.meta(v,'__tostring');if(m)return R.sync(m,[v])[0];
+    if(v instanceof Table||typeof v==='function'){v.$id=v.$id||(++R.ids);return R.type(v)+': 0x'+v.$id.toString(16).padStart(8,'0')}
+    return v.toString();
+  },ids:4096,
+  num(v){const n=typeof v==='number'?v:typeof v==='string'&&v.trim()!==''?Number(v):NaN;if(n!==n&&typeof v!=='number')throw new LuaError("number expected, got "+R.type(v));return n},
+  arith(name,a,b,f){
+    if((typeof a==='number'||typeof a==='string')&&(typeof b==='number'||typeof b==='string'))return f(R.num(a),R.num(b));
+    const m=R.meta(a,name)||R.meta(b,name);if(m)return R.sync(m,[a,b])[0];
+    for(const x of[a,b])if(x&&x.arith){const r=x.arith(name,a,b);if(r!==undefined)return r}
+    throw new LuaError("attempt to perform arithmetic ("+name.slice(2)+") on "+R.type(a)+" and "+R.type(b));
+  },
+  add:(a,b)=>typeof a==='number'&&typeof b==='number'?a+b:R.arith('__add',a,b,(x,y)=>x+y),
+  sub:(a,b)=>typeof a==='number'&&typeof b==='number'?a-b:R.arith('__sub',a,b,(x,y)=>x-y),
+  mul:(a,b)=>typeof a==='number'&&typeof b==='number'?a*b:R.arith('__mul',a,b,(x,y)=>x*y),
+  div:(a,b)=>typeof a==='number'&&typeof b==='number'?a/b:R.arith('__div',a,b,(x,y)=>x/y),
+  idiv:(a,b)=>R.arith('__idiv',a,b,(x,y)=>Math.floor(x/y)),
+  mod:(a,b)=>R.arith('__mod',a,b,(x,y)=>x-Math.floor(x/y)*y),
+  pow:(a,b)=>R.arith('__pow',a,b,Math.pow),
+  unm:a=>typeof a==='number'?-a:R.meta(a,'__unm')?R.sync(R.meta(a,'__unm'),[a])[0]:a&&a.arith?a.arith('__unm',a):-R.num(a),
+  len(v){if(typeof v==='string')return v.length;if(v instanceof Table){const m=R.meta(v,'__len');return m?R.sync(m,[v])[0]:v.n}throw new LuaError("attempt to get length of a "+R.type(v)+" value")},
+  concat(a,b){const ok=x=>typeof x==='string'||typeof x==='number';if(ok(a)&&ok(b))return R.str(a)+R.str(b);const m=R.meta(a,'__concat')||R.meta(b,'__concat');if(m)return R.sync(m,[a,b])[0];throw new LuaError("attempt to concatenate "+R.type(a)+" with "+R.type(b))},
+  eq(a,b){if(a===b)return true;if(a instanceof Table&&b instanceof Table){const m=R.meta(a,'__eq')||R.meta(b,'__eq');return m?R.truthy(R.sync(m,[a,b])[0]):false}if(a&&b&&a.equals&&a.constructor===b.constructor)return a.equals(b);return false},
+  ne:(a,b)=>!R.eq(a,b),
+  cmp(n,a,b,f){if(typeof a===typeof b&&(typeof a==='number'||typeof a==='string'))return f(a,b);const m=R.meta(a,n)||R.meta(b,n);if(m)return R.truthy(R.sync(m,[a,b])[0]);throw new LuaError("attempt to compare "+R.type(a)+" and "+R.type(b))},
+  lt:(a,b)=>R.cmp('__lt',a,b,(x,y)=>x<y),gt:(a,b)=>R.lt(b,a),
+  le:(a,b)=>R.cmp('__le',a,b,(x,y)=>x<=y),ge:(a,b)=>R.le(b,a),
+  iter(v){
+    const f=v[0];
+    if(f instanceof Table){const it=R.meta(f,'__iter');if(it)return R.sync(it,[f]);return pairsFn(f)}
+    return v;
+  }
+};
+const pairsFn=t=>{if(!(t instanceof Table))throw new LuaError("table expected, got "+R.type(t));const keys=[...t.m.keys()];
+  // array part first, in order
+  keys.sort((a,b)=>{const x=typeof a==='number',y=typeof b==='number';return x&&y?a-b:x?-1:y?1:0});
+  let i=0;return[()=>{while(i<keys.length){const k=keys[i++];if(t.m.has(k))return[k,t.m.get(k)]}return[undefined]},t,undefined]};
+
+/* ---------- threads & scheduler ---------- */
+class Thread{constructor(f){this.f=f;this.gen=null;this.status='suspended';this.timer=null;this.dead=false}}
+let generation=0;const timers=new Set();
+const luaMessage=e=>e instanceof LuaError?e.value:(e instanceof RangeError?"stack overflow":e.message);
+function report(e){if(typeof HOST!=='undefined')HOST.log('err','Line '+R.line+': '+R.str(luaMessage(e)))}
+function later(sec,fn){const g=generation;const id=setTimeout(()=>{timers.delete(id);if(g===generation)fn()},Math.max(0,sec*1000));timers.add(id);return id}
+function resumeTask(th,args){
+  if(th.status!=='suspended')return;
+  const outer=ops;budgetStart=performance.now();ops=0;
+  if(!th.gen)th.gen=R.call(th.f,args);
+  th.status='running';R.current=th;
+  try{
+    const r=th.gen.next(args);
+    if(r.done){th.status='dead';return}
+    th.status='suspended';
+    if(r.value&&r.value.wait!==undefined){const t0=performance.now();th.timer=later(Math.max(r.value.wait,1/60),()=>resumeTask(th,r.value.args||[(performance.now()-t0)/1000]))}
+  }catch(e){th.status='dead';report(e)}
+}
+function spawn(f,args){const th=f instanceof Thread?f:new Thread(f);if(!(f instanceof Thread)&&typeof f!=='function')throw new LuaError("function expected");resumeTask(th,args);return th}
+function*coResume(th,...a){
+  if(!(th instanceof Thread))throw new LuaError("coroutine expected");
+  if(th.status!=='suspended')return[false,"cannot resume "+th.status+" coroutine"];
+  if(!th.gen)th.gen=R.call(th.f,a);
+  let input=a;
+  for(;;){
+    th.status='running';let r;
+    try{r=th.gen.next(input)}catch(e){th.status='dead';return[false,luaMessage(e)]}
+    if(r.done){th.status='dead';return[true,...r.value]}
+    th.status='suspended';
+    if(r.value.wait!==undefined){input=yield r.value;continue}
+    return[true,...r.value.y];
+  }
+}
+
+/* ---------- standard library ---------- */
+function toRegex(p,flags){
+  const cls={a:'A-Za-z',d:'0-9',s:'\\s',w:'A-Za-z0-9',u:'A-Z',l:'a-z',p:'!-\\/:-@\\[-`{-~',x:'0-9A-Fa-f',c:'\\x00-\\x1f'};
+  let out='',inSet=false;const q=c=>/[.*+?^${}()|[\]\\\/-]/.test(c)?'\\'+c:c;
+  for(let i=0;i<p.length;i++){const c=p[i];
+    if(c==='%'){const n=p[++i];const l=n&&n.toLowerCase();
+      if(cls[l]){const neg=n!==l;if(inSet){if(neg)out+=l==='s'?'\\S':l==='d'?'\\D':l==='w'?'\\W':'';else out+=cls[l]}else out+=(neg?'[^':'[')+cls[l]+']'}
+      else if(/\d/.test(n))out+='\\'+n;else if(n==='b'||n==='f')throw new LuaError("%b and %f patterns are not supported here");else out+=q(n)}
+    else if(inSet){if(c===']'){inSet=false;out+=']'}else out+=c==='\\'?'\\\\':c==='['?'\\[':c}
+    else if(c==='['){inSet=true;out+='[';if(p[i+1]==='^'){out+='^';i++}if(p[i+1]===']'){out+='\\]';i++}}
+    else if(c==='-'&&i>0)out+='*?';
+    else if('*+?.()'.includes(c))out+=c==='.'?'[\\s\\S]':c;
+    else if(c==='^'&&i===0)out+='^';
+    else if(c==='$'&&i===p.length-1)out+='$';
+    else out+=q(c);
+  }
+  return new RegExp(out,flags);
+}
+const startAt=(s,i)=>{i=i===undefined?1:i;return i<0?Math.max(s.length+i,0):Math.max(i-1,0)};
+const caps=m=>m.length>1?m.slice(1):[m[0]];
+function format(f,...a){let i=0;return String(f).replace(/%([-+ #0]*)(\d*)(?:\.(\d+))?([a-zA-Z%*])/g,(all,fl,w,pr,c)=>{
+  if(c==='%')return'%';const v=a[i++];let s;
+  if(c==='s'||c==='*')s=R.str(v),pr!==undefined&&(s=s.slice(0,+pr));
+  else if(c==='q')s=JSON.stringify(R.str(v));
+  else if(c==='c')s=String.fromCharCode(v);
+  else{let n=R.num(v);if(c==='d'||c==='i')s=String(Math.trunc(n));else if(c==='f')s=n.toFixed(pr===undefined?6:+pr);else if(c==='x')s=Math.trunc(n).toString(16);else if(c==='X')s=Math.trunc(n).toString(16).toUpperCase();else if(c==='g')s=String(+n.toPrecision(+pr||6));else s=String(n);if(fl.includes('+')&&n>=0)s='+'+s}
+  if(w)s=fl.includes('-')?s.padEnd(+w):s.padStart(+w,fl.includes('0')?'0':' ');return s})}
+const tbl=t=>{if(!(t instanceof Table))throw new LuaError("table expected, got "+R.type(t));return t};
+function stdlib(){
+  const G=R.G;G.clear();
+  const set=o=>{for(const k in o)G.set(k,o[k])};
+  set({
+    print:(...a)=>{HOST.log('out',a.map(R.str).join(' '))},warn:(...a)=>{HOST.log('warn',a.map(R.str).join(' '))},
+    error:m=>{throw new LuaError(m)},
+    assert:(...a)=>{if(!R.truthy(a[0]))throw new LuaError(a[1]===undefined?"assertion failed!":a[1]);return a},
+    type:R.type,typeof:v=>v&&v.typeName?v.typeName:R.type(v),tostring:R.str,
+    tonumber:(v,b)=>{if(typeof v==='number')return v;if(typeof v!=='string'||!v.trim())return[undefined];const n=b?parseInt(v,b):Number(v);return Number.isNaN(n)?[undefined]:n},
+    pairs:pairsFn,ipairs:t=>{tbl(t);return[(s,i)=>{const v=R.get(s,i+1);return v===undefined?[undefined]:[i+1,v]},t,0]},
+    next:(t,k)=>{const keys=[...tbl(t).m.keys()];const i=k===undefined?0:keys.indexOf(k)+1;return i<keys.length?[keys[i],t.m.get(keys[i])]:[undefined]},
+    select:(n,...a)=>n==='#'?a.length:a.slice(n<0?a.length+n:n-1),
+    unpack:(t,i=1,j)=>{const o=[];for(j=j??tbl(t).n;i<=j;i++)o.push(t.raw(i));return o},
+    setmetatable:(t,m)=>{tbl(t).mt=m;return t},getmetatable:t=>t instanceof Table&&t.mt?(t.mt.raw('__metatable')??t.mt):[undefined],
+    rawget:(t,k)=>[tbl(t).raw(k)],rawset:(t,k,v)=>{tbl(t).put(k,v);return t},rawequal:(a,b)=>a===b,rawlen:v=>typeof v==='string'?v.length:tbl(v).n,
+    pcall:function*(f,...a){try{return[true,...yield* R.call(f,a)]}catch(e){return[false,luaMessage(e)]}},
+    xpcall:function*(f,h,...a){try{return[true,...yield* R.call(f,a)]}catch(e){return[false,...yield* R.call(h,[luaMessage(e)])]}},
+    newproxy:()=>new Table()
+  });
+  const M={pi:Math.PI,huge:Infinity};
+  for(const k of['abs','ceil','floor','sqrt','sin','cos','tan','asin','acos','atan','exp','sinh','cosh','tanh','sign'])M[k]=x=>Math[k](R.num(x));
+  Object.assign(M,{max:(...a)=>Math.max(...a.map(R.num)),min:(...a)=>Math.min(...a.map(R.num)),clamp:(x,a,b)=>Math.min(Math.max(x,a),b),
+    round:x=>Math.sign(x)*Math.round(Math.abs(x)),rad:x=>x*Math.PI/180,deg:x=>x*180/Math.PI,atan2:Math.atan2,pow:Math.pow,fmod:(a,b)=>a%b,
+    log:(x,b)=>b?Math.log(x)/Math.log(b):Math.log(x),log10:Math.log10,modf:x=>[Math.trunc(x),x-Math.trunc(x)],lerp:(a,b,t)=>a+(b-a)*t,
+    random:(a,b)=>a===undefined?Math.random():b===undefined?1+Math.floor(Math.random()*a):a+Math.floor(Math.random()*(b-a+1)),randomseed:()=>{},
+    noise:(x,y=0)=>Math.sin(x*12.9898+y*78.233)*.5});
+  const Str={
+    len:s=>s.length,upper:s=>s.toUpperCase(),lower:s=>s.toLowerCase(),rep:(s,n,sep='')=>n>0?Array(n).fill(s).join(sep):'',reverse:s=>[...s].reverse().join(''),
+    sub:(s,i,j)=>{s=R.str(s);const n=s.length;j=j??-1;i=i<0?Math.max(n+i+1,1):Math.max(i,1);j=j<0?n+j+1:Math.min(j,n);return s.slice(i-1,Math.max(j,i-1))},
+    byte:(s,i=1,j)=>{const o=[];i=i<0?s.length+i+1:i;j=j??i;for(;i<=j&&i<=s.length;i++)o.push(s.charCodeAt(i-1));return o},
+    char:(...a)=>String.fromCharCode(...a),format,split:(s,d=',')=>list(s.split(d)),
+    find:(s,p,i,plain)=>{const at=startAt(s,i);if(plain){const k=s.indexOf(p,at);return k<0?[undefined]:[k+1,k+p.length]}const re=toRegex(p,'g');re.lastIndex=at;const m=re.exec(s);return m?[m.index+1,m.index+m[0].length,...m.slice(1)]:[undefined]},
+    match:(s,p,i)=>{const re=toRegex(p,'g');re.lastIndex=startAt(s,i);const m=re.exec(s);return m?caps(m):[undefined]},
+    gmatch:(s,p)=>{const it=s.matchAll(toRegex(p,'g'));return()=>{const r=it.next();return r.done?[undefined]:caps(r.value)}},
+    gsub:(s,p,r,max=Infinity)=>{let n=0;const out=R.str(s).replace(toRegex(p,'g'),(...m)=>{if(n>=max)return m[0];n++;const g=m.slice(0,-2),c=g.length>1?g.slice(1):[g[0]];let v;
+        if(typeof r==='string')return r.replace(/%(.)/g,(_,d)=>d==='0'?g[0]:/\d/.test(d)?c[d-1]:d);
+        v=r instanceof Table?R.get(r,c[0]):R.sync(r,c)[0];return v===undefined||v===false?g[0]:R.str(v)});return[out,n]}
+  };
+  const Tb={
+    insert:(t,...a)=>{tbl(t);if(a.length===1)t.put(t.n+1,a[0]);else{const[pos,v]=a;for(let i=t.n;i>=pos;i--)t.put(i+1,t.raw(i));t.put(pos,v)}},
+    remove:(t,pos)=>{const n=tbl(t).n;if(!n)return[undefined];pos=pos??n;const v=t.raw(pos);const vals=[];for(let i=1;i<=n;i++)if(i!==pos)vals.push(t.raw(i));for(let i=n;i>=1;i--)t.put(i,undefined);vals.forEach((x,i)=>t.put(i+1,x));return v},
+    concat:(t,s='',i=1,j)=>{const o=[];for(j=j??tbl(t).n;i<=j;i++)o.push(R.str(t.raw(i)));return o.join(s)},
+    sort:(t,f)=>{const a=[];for(let i=1;i<=tbl(t).n;i++)a.push(t.raw(i));a.sort((x,y)=>{const lt=(p,q)=>f?R.truthy(R.sync(f,[p,q])[0]):R.lt(p,q);return lt(x,y)?-1:lt(y,x)?1:0});a.forEach((v,i)=>t.put(i+1,v))},
+    find:(t,v,i=1)=>{for(;i<=tbl(t).n;i++)if(t.raw(i)===v)return i;return[undefined]},
+    clear:t=>{t.m.clear();t.n=0},clone:t=>{const c=new Table();c.m=new Map(tbl(t).m);c.n=t.n;c.mt=t.mt;return c},
+    freeze:t=>{t.frozen=true;return t},isfrozen:t=>t.frozen,create:(n,v)=>list(Array(n).fill(v)),
+    pack:(...a)=>{const t=list(a);t.put('n',a.length);return t},unpack:G.get('unpack'),
+    getn:t=>t.n
+  };
+  const Co={
+    create:f=>new Thread(f),resume:coResume,
+    yield:function*(...a){return yield{y:a}},
+    wrap:f=>{const th=new Thread(f);return function*(...a){const[ok,...r]=yield* coResume(th,...a);if(!ok)throw new LuaError(r[0]);return r}},
+    status:t=>t.status,running:()=>[undefined],isyieldable:()=>true,close:t=>{t.status='dead';return true}
+  };
+  const wait=function*(t=0){const r=yield{wait:t};return r};
+  const Task={
+    wait,spawn:(f,...a)=>spawn(f,a),
+    delay:(t,f,...a)=>{const th=f instanceof Thread?f:new Thread(f);th.timer=later(t||0,()=>resumeTask(th,a));return th},
+    defer:(f,...a)=>{const th=f instanceof Thread?f:new Thread(f);th.timer=later(0,()=>resumeTask(th,a));return th},
+    cancel:th=>{clearTimeout(th.timer);th.status='dead'}
+  };
+  set({math:dict(M),string:dict(Str),table:dict(Tb),coroutine:dict(Co),task:dict(Task),wait,spawn:f=>{Task.defer(f)},delay:(t,f)=>{Task.delay(t,f)},
+    tick:()=>Date.now()/1000,time:()=>performance.now()/1000,
+    os:dict({clock:()=>performance.now()/1000,time:()=>Math.floor(Date.now()/1000),date:()=>new Date().toLocaleString()}),
+    utf8:dict({char:(...a)=>String.fromCodePoint(...a),len:s=>[...s].length}),
+    _G:new Table(),shared:new Table()});
+  const env=new Table();
+  set({getgenv:()=>env,getrenv:()=>env,
+    loadstring:src=>{try{const f=compile(String(src));return(...a)=>f(R,...a)}catch(e){return[undefined,luaMessage(e)]}}});
+}
+/* ---------- datatypes ---------- */
+class Data{
+  lget(k){if(k in this.f)return this.f[k];const m=this.methods&&this.methods[k];if(m)return m;throw new LuaError(k+" is not a valid member of "+this.typeName)}
+  lset(k){throw new LuaError(k+" cannot be assigned to")}
+  equals(o){return this.toString()===o.toString()}
+}
+function dtype(name,keys,extra={}){
+  const C=class extends Data{constructor(f){super();this.f=f}toString(){return keys.map(k=>R.str(this.f[k])).join(', ')}};
+  C.prototype.typeName=name;Object.assign(C.prototype,extra);return C;
+}
+const lerpN=(a,b,t)=>a+(b-a)*t;
+const UDim=dtype('UDim',['Scale','Offset'],{arith(n,a,b){const s=n==='__add'?1:n==='__sub'?-1:0;if(s&&a instanceof UDim&&b instanceof UDim)return udim(a.f.Scale+s*b.f.Scale,a.f.Offset+s*b.f.Offset)},lerp(o,t){return udim(lerpN(this.f.Scale,o.f.Scale,t),lerpN(this.f.Offset,o.f.Offset,t))}});
+const udim=(s=0,o=0)=>new UDim({Scale:s,Offset:o});
+const UDim2=dtype('UDim2',['X','Y'],{arith(n,a,b){const s=n==='__add'?1:n==='__sub'?-1:0;if(s&&a instanceof UDim2&&b instanceof UDim2)return udim2(a.f.X.f.Scale+s*b.f.X.f.Scale,a.f.X.f.Offset+s*b.f.X.f.Offset,a.f.Y.f.Scale+s*b.f.Y.f.Scale,a.f.Y.f.Offset+s*b.f.Y.f.Offset)},
+  lerp(o,t){return new UDim2(mk2(this.f.X.lerp(o.f.X,t),this.f.Y.lerp(o.f.Y,t)))},methods:{Lerp:(s,o,t)=>s.lerp(o,t)}});
+const mk2=(X,Y)=>({X,Y,Width:X,Height:Y});
+const udim2=(a=0,b=0,c=0,d=0)=>new UDim2(mk2(udim(a,b),udim(c,d)));
+function vecType(name,keys){
+  const V=dtype(name,keys,{
+    arith(n,a,b){const op={__add:(x,y)=>x+y,__sub:(x,y)=>x-y,__mul:(x,y)=>x*y,__div:(x,y)=>x/y,__unm:x=>-x}[n];if(!op)return;
+      const g=(v,k)=>typeof v==='number'?v:v&&v.f?v.f[k]:0;return make(...keys.map(k=>op(g(a,k),g(b??a,k))))},
+    lerp(o,t){return make(...keys.map(k=>lerpN(this.f[k],o.f[k],t)))},
+    lget(k){if(k==='Magnitude')return Math.hypot(...keys.map(x=>this.f[x]));if(k==='Unit'){const m=this.lget('Magnitude')||1;return make(...keys.map(x=>this.f[x]/m))}return Data.prototype.lget.call(this,k)},
+    methods:{Lerp:(s,o,t)=>s.lerp(o,t),Dot:(a,b)=>keys.reduce((s,k)=>s+a.f[k]*b.f[k],0)}});
+  const make=(...v)=>new V(Object.fromEntries(keys.map((k,i)=>[k,v[i]||0])));
+  return[V,make];
+}
+const[Vector2,v2]=vecType('Vector2',['X','Y']);
+const[Vector3,v3]=vecType('Vector3',['X','Y','Z']);
+const Color3=dtype('Color3',['R','G','B'],{lerp(o,t){return col(lerpN(this.f.R,o.f.R,t),lerpN(this.f.G,o.f.G,t),lerpN(this.f.B,o.f.B,t))},
+  methods:{Lerp:(s,o,t)=>s.lerp(o,t),ToHex:c=>hex(c).slice(1),ToHSV:c=>{const{R:r,G:g,B:b}=c.f,mx=Math.max(r,g,b),d=mx-Math.min(r,g,b);let h=!d?0:mx===r?((g-b)/d)%6:mx===g?(b-r)/d+2:(r-g)/d+4;return[(h/6+1)%1,mx?d/mx:0,mx]}}});
+const col=(r=0,g=0,b=0)=>new Color3({R:r,G:g,B:b});
+const rgb=(r=0,g=0,b=0)=>col(r/255,g/255,b/255);
+const hsv=(h,s,v)=>{const f=n=>{const k=(n+h*6)%6;return v-v*s*Math.max(0,Math.min(k,4-k,1))};return col(f(5),f(3),f(1))};
+const css=(c,a=1)=>`rgba(${Math.round(c.f.R*255)},${Math.round(c.f.G*255)},${Math.round(c.f.B*255)},${a})`;
+const hex=c=>'#'+['R','G','B'].map(k=>Math.round(c.f[k]*255).toString(16).padStart(2,'0')).join('');
+const Seq=dtype('ColorSequence',['Keypoints']), NSeq=dtype('NumberSequence',['Keypoints']), Key=dtype('ColorSequenceKeypoint',['Time','Value']);
+const seq=(C,a,b)=>new C({Keypoints:a instanceof Table?a:list([new Key({Time:0,Value:a}),new Key({Time:1,Value:b??a})])});
+const keys=s=>{const o=[];for(let i=1;i<=s.f.Keypoints.n;i++)o.push(s.f.Keypoints.raw(i).f);return o};
+const TweenInfoT=dtype('TweenInfo',['Time','EasingStyle','EasingDirection']);
+const RectT=dtype('Rect',['Min','Max']);
+const FontT=dtype('Font',['Family','Weight','Style']);
+
+/* ---------- Enum ---------- */
+class EnumItem extends Data{constructor(type,name){super();this.typeName='EnumItem';this.name=name;this.type=type;this.f={Name:name,EnumType:type,Value:0}}toString(){return 'Enum.'+this.type+'.'+this.name}equals(o){return this===o}}
+const enumCache=new Map();
+const E=(t,n)=>{const k=t+'.'+n;if(!enumCache.has(k))enumCache.set(k,new EnumItem(t,n));return enumCache.get(k)};
+const EnumRoot={typeName:'Enums',lget:t=>({typeName:'Enum',lget:n=>E(t,n),toString:()=>t})};
+
+/* ---------- signals ---------- */
+class Signal{
+  constructor(){this.cons=[];this.typeName='RBXScriptSignal'}
+  lget(k){const s=this;
+    if(k==='Connect'||k==='connect'||k==='Once'||k==='ConnectParallel')return(_,f)=>{if(typeof f!=='function')throw new LuaError("Attempt to connect failed: Passed value is not a function");const c={f,once:k==='Once'};s.cons.push(c);
+      const conn={typeName:'RBXScriptConnection',lget:n=>n==='Disconnect'||n==='disconnect'?()=>{s.cons=s.cons.filter(x=>x!==c);c.off=true}:n==='Connected'?!c.off:undefined,toString:()=>'Connection'};return conn};
+    if(k==='Wait'||k==='wait')return function*(){const th=R.current;s.cons.push({once:true,native:a=>resumeTask(th,a)});
+      return yield{y:[]}};
+    throw new LuaError(k+" is not a valid member of RBXScriptSignal")}
+  lset(){throw new LuaError("cannot assign to a signal")}
+  fire(...a){for(const c of[...this.cons]){if(c.off)continue;if(c.once){this.cons=this.cons.filter(x=>x!==c);c.off=true}
+    if(c.native)c.native(a);else spawn(c.f,a)}}
+  toString(){return'Signal'}
+}
+/* ---------- instances ---------- */
+let dirty=true,SCREEN={w:844,h:390},roots={},services={};
+const markDirty=()=>{dirty=true};
+const GUIOBJ=['Frame','TextLabel','TextButton','TextBox','ImageLabel','ImageButton','ScrollingFrame','ViewportFrame','CanvasGroup','VideoFrame'];
+const white=()=>col(1,1,1),black=()=>col(0,0,0);
+function defaults(cls){
+  const d={};const add=o=>Object.assign(d,o);
+  if(GUIOBJ.includes(cls))add({Position:udim2(),Size:udim2(),AnchorPoint:v2(),BackgroundColor3:rgb(163,162,165),BackgroundTransparency:0,BorderColor3:rgb(27,42,53),BorderSizePixel:1,BorderMode:E('BorderMode','Outline'),Visible:true,ZIndex:1,LayoutOrder:0,Rotation:0,ClipsDescendants:cls==='ScrollingFrame',Active:/Button|Box/.test(cls),Draggable:false,Selectable:true,Selected:false,Interactable:true,AutomaticSize:E('AutomaticSize','None'),SizeConstraint:E('SizeConstraint','RelativeXY')});
+  if(/^Text/.test(cls))add({Text:cls==='TextButton'?'Button':cls==='TextBox'?'':'Label',TextColor3:rgb(27,42,53),TextTransparency:0,TextSize:14,TextScaled:false,TextWrapped:false,TextWrap:false,Font:E('Font','SourceSans'),FontFace:undefined,TextXAlignment:E('TextXAlignment','Center'),TextYAlignment:E('TextYAlignment','Center'),TextStrokeColor3:black(),TextStrokeTransparency:1,RichText:false,LineHeight:1,TextTruncate:E('TextTruncate','None'),MaxVisibleGraphemes:-1});
+  if(cls==='TextBox')add({PlaceholderText:'',PlaceholderColor3:rgb(178,178,178),ClearTextOnFocus:true,MultiLine:false,TextEditable:true});
+  if(/Button$/.test(cls))add({AutoButtonColor:true,Modal:false,Style:E('ButtonStyle','Custom')});
+  if(/^Image/.test(cls))add({Image:'',ImageColor3:white(),ImageTransparency:0,ScaleType:E('ScaleType','Stretch'),SliceCenter:undefined,SliceScale:1,TileSize:udim2(1,0,1,0),ImageRectOffset:v2(),ImageRectSize:v2(),HoverImage:'',PressedImage:'',ResampleMode:undefined});
+  if(cls==='ScrollingFrame')add({CanvasSize:udim2(0,0,2,0),CanvasPosition:v2(),ScrollBarThickness:12,ScrollBarImageColor3:black(),ScrollBarImageTransparency:0,ScrollingDirection:E('ScrollingDirection','XY'),ScrollingEnabled:true,AutomaticCanvasSize:E('AutomaticSize','None'),ElasticBehavior:undefined,TopImage:'',MidImage:'',BottomImage:'',VerticalScrollBarInset:undefined});
+  if(cls==='CanvasGroup')add({GroupTransparency:0,GroupColor3:white()});
+  if(cls==='ScreenGui')add({Enabled:true,ResetOnSpawn:true,DisplayOrder:0,IgnoreGuiInset:false,ZIndexBehavior:E('ZIndexBehavior','Sibling'),ScreenInsets:undefined});
+  if(cls==='UICorner')add({CornerRadius:udim(0,8)});
+  if(cls==='UIStroke')add({Color:black(),Thickness:1,Transparency:0,ApplyStrokeMode:E('ApplyStrokeMode','Contextual'),LineJoinMode:undefined,Enabled:true});
+  if(cls==='UIGradient')add({Color:seq(Seq,white()),Transparency:seq(NSeq,0),Rotation:0,Offset:v2(),Enabled:true});
+  if(cls==='UIPadding')add({PaddingTop:udim(),PaddingBottom:udim(),PaddingLeft:udim(),PaddingRight:udim()});
+  if(cls==='UIListLayout')add({Padding:udim(),FillDirection:E('FillDirection','Vertical'),HorizontalAlignment:E('HorizontalAlignment','Left'),VerticalAlignment:E('VerticalAlignment','Top'),SortOrder:E('SortOrder','Name'),Wraps:false});
+  if(cls==='UIGridLayout')add({CellSize:udim2(0,100,0,100),CellPadding:udim2(0,5,0,5),FillDirection:E('FillDirection','Horizontal'),FillDirectionMaxCells:0,HorizontalAlignment:E('HorizontalAlignment','Left'),VerticalAlignment:E('VerticalAlignment','Top'),SortOrder:E('SortOrder','Name'),StartCorner:undefined});
+  if(cls==='UIAspectRatioConstraint')add({AspectRatio:1,AspectType:undefined,DominantAxis:E('DominantAxis','Width')});
+  if(cls==='UISizeConstraint')add({MinSize:v2(),MaxSize:v2(Infinity,Infinity)});
+  if(cls==='UITextSizeConstraint')add({MinTextSize:1,MaxTextSize:100});
+  if(cls==='UIScale')add({Scale:1});
+  if(/Value$/.test(cls))add({Value:{StringValue:'',BoolValue:false,NumberValue:0,IntValue:0}[cls]});
+  if(cls==='Sound')add({SoundId:'',Volume:.5,PlaybackSpeed:1,Looped:false});
+  if(cls==='Humanoid')add({WalkSpeed:16,JumpPower:50,JumpHeight:7.2,Health:100,MaxHealth:100});
+  if(cls==='BlurEffect')add({Size:24,Enabled:true});
+  return d;
+}
+const CREATABLE=[...GUIOBJ,'ScreenGui','BillboardGui','SurfaceGui','UICorner','UIStroke','UIGradient','UIPadding','UIListLayout','UIGridLayout','UIAspectRatioConstraint','UISizeConstraint','UITextSizeConstraint','UIScale','UIPageLayout','UITableLayout','UIFlexItem','Folder','Configuration','StringValue','BoolValue','NumberValue','IntValue','ObjectValue','Sound','BindableEvent','RemoteEvent','BlurEffect','Part','Model','Camera'];
+const EVENTS={MouseButton1Click:1,MouseButton1Down:1,MouseButton1Up:1,MouseButton2Click:1,MouseButton2Down:1,MouseButton2Up:1,Activated:1,MouseEnter:1,MouseLeave:1,MouseMoved:1,InputBegan:1,InputChanged:1,InputEnded:1,Focused:1,FocusLost:1,ChildAdded:1,ChildRemoved:1,DescendantAdded:1,AncestryChanged:1,Destroying:1,Changed:1};
+class Inst{
+  constructor(cls,name){this.cls=cls;this.typeName='Instance';this.p=Object.assign({Name:name||cls},defaults(cls));this.children=[];this.parent=undefined;this.signals={};this.psig={};this.attrs=new Map();this.destroyed=false;this.dom=null;this.abs={x:0,y:0,w:0,h:0}}
+  toString(){return this.p.Name}
+  sig(n){return this.signals[n]||(this.signals[n]=new Signal())}
+  fire(n,...a){this.signals[n]&&this.signals[n].fire(...a)}
+  find(n,deep){for(const c of this.children){if(c.p.Name===n)return c;if(deep){const r=c.find(n,true);if(r)return r}}}
+  descendants(o=[]){for(const c of this.children){o.push(c);c.descendants(o)}return o}
+  isA(c){return c===this.cls||c==='Instance'||(c==='GuiObject'&&GUIOBJ.includes(this.cls))||(c==='GuiButton'&&/Button$/.test(this.cls))||((c==='GuiBase2d'||c==='GuiBase')&&(GUIOBJ.includes(this.cls)||/Gui$/.test(this.cls)))||(c==='LayerCollector'&&/Gui$/.test(this.cls))||(c==='UIBase'&&/^UI/.test(this.cls))||(c==='UIComponent'&&/^UI/.test(this.cls))||(c==='ValueBase'&&/Value$/.test(this.cls))}
+  path(){return this.parent&&this.parent.cls!=='DataModel'?this.parent.path()+'.'+this.p.Name:this.p.Name}
+  setParent(np){
+    if(np===this.parent)return;
+    if(np!==undefined&&!(np instanceof Inst))throw new LuaError("Parent must be an Instance");
+    if(this.destroyed&&np)throw new LuaError("The Parent property of "+this.p.Name+" is locked");
+    for(let a=np;a;a=a.parent)if(a===this)throw new LuaError("Attempt to create a circular parent reference");
+    const old=this.parent;if(old){old.children=old.children.filter(c=>c!==this);old.fire('ChildRemoved',this)}
+    this.parent=np;markDirty();
+    if(np){np.children.push(this);np.fire('ChildAdded',this);for(let a=np;a;a=a.parent)a.fire('DescendantAdded',this)}
+    this.changed('Parent');this.fire('AncestryChanged',this,np);
+  }
+  destroy(){if(this.destroyed)return;this.fire('Destroying');this.setParent(undefined);this.destroyed=true;for(const c of[...this.children])c.destroy();for(const s of Object.values(this.signals))if(s!==this.signals.Destroying)s.cons=[]}
+  clone(){const c=new Inst(this.cls,this.p.Name);Object.assign(c.p,this.p);c.attrs=new Map(this.attrs);for(const k of this.children){const x=k.clone();x.parent=c;c.children.push(x)}return c}
+  changed(k){this.fire('Changed',/Value$/.test(this.cls)&&k==='Value'?this.p.Value:k);this.psig[k]&&this.psig[k].fire()}
+  lget(k){
+    if(Object.prototype.hasOwnProperty.call(this.p,k))return this.p[k];
+    if(k==='Parent')return this.parent;if(k==='ClassName')return this.cls;
+    if(k.startsWith('Absolute')){layoutNow();if(k==='AbsoluteSize')return v2(this.abs.w,this.abs.h);if(k==='AbsolutePosition')return v2(this.abs.x,this.abs.y);if(k==='AbsoluteRotation')return this.p.Rotation||0;if(k==='AbsoluteContentSize')return v2(this.content?.w,this.content?.h);if(k==='AbsoluteCanvasSize')return v2(this.canvas?.w,this.canvas?.h);if(k==='AbsoluteWindowSize')return v2(this.abs.w,this.abs.h)}
+    if(k==='TextBounds'){const m=measure(this,this.p.TextSize,this.p.TextWrapped?this.abs.w:0);return v2(m.w,m.h)}
+    if(k==='TextFits')return true;if(k==='ContentText')return this.p.Text;
+    const m=METHODS[k];if(m&&(!m.cls||m.cls.includes(this.cls)))return m.f;
+    if(this.cls==='DataModel'){if(k==='PlaceId'||k==='GameId')return 0;if(k==='JobId')return'sim';if(services[k])return services[k]}
+    if(this.svc&&k in this.svc)return this.svc[k];
+    if(EVENTS[k]||(this.events&&this.events.includes(k)))return this.sig(k);
+    const c=this.find(k);if(c)return c;
+    throw new LuaError(k+' is not a valid member of '+this.cls+' "'+this.path()+'"');
+  }
+  lset(k,v){
+    if(k==='Parent')return this.setParent(v);
+    if(this.svc&&k in this.svc){this.svc[k]=v;return}
+    if(!Object.prototype.hasOwnProperty.call(this.p,k))throw new LuaError(k+' is not a valid member of '+this.cls+' "'+this.path()+'"');
+    const old=this.p[k];
+    if(old!==undefined&&v!==undefined){const t=x=>x&&x.typeName?x.typeName:typeof x;
+      if(typeof old==='string'&&typeof v==='number')v=R.str(v);
+      else if(t(old)!==t(v)&&k!=='Value')throw new LuaError("invalid argument to "+k+" ("+t(old)+" expected, got "+(v===undefined?'nil':t(v))+")")}
+    else if(v===undefined&&old!==undefined&&k!=='Value')throw new LuaError("invalid argument to "+k+" (got nil)");
+    if(old===v||(old&&old.equals&&v&&old.constructor===v.constructor&&old.equals(v)))return;
+    this.p[k]=v;if(k==='TextWrap')this.p.TextWrapped=v;markDirty();this.changed(k);
+  }
+}
+const need=(x)=>{if(!(x instanceof Inst))throw new LuaError("Expected ':' not '.' calling a member function");return x};
+const METHODS={};
+const meth=(n,f,cls)=>METHODS[n]={f,cls};
+meth('Destroy',s=>need(s).destroy());meth('Remove',s=>need(s).setParent(undefined));
+meth('GetChildren',s=>list(need(s).children));meth('GetDescendants',s=>list(need(s).descendants()));
+meth('FindFirstChild',(s,n,d)=>[need(s).find(n,d)]);
+meth('WaitForChild',function*(s,n,t){const start=Date.now();for(;;){const c=need(s).find(n);if(c)return[c];if(t!==undefined&&Date.now()-start>t*1000)return[undefined];if(Date.now()-start>5000&&t===undefined)throw new LuaError("Infinite yield possible on "+s.path()+':WaitForChild("'+n+'")');yield{wait:0.05}}});
+meth('FindFirstChildOfClass',(s,c)=>[s.children.find(x=>x.cls===c)]);meth('FindFirstChildWhichIsA',(s,c,d)=>[(d?s.descendants():s.children).find(x=>x.isA(c))]);
+meth('FindFirstAncestor',(s,n)=>{for(let a=s.parent;a;a=a.parent)if(a.p.Name===n)return a;return[undefined]});
+meth('FindFirstAncestorOfClass',(s,c)=>{for(let a=s.parent;a;a=a.parent)if(a.cls===c)return a;return[undefined]});
+meth('IsA',(s,c)=>s.isA(c));meth('Clone',s=>s.clone());meth('ClearAllChildren',s=>{for(const c of[...s.children])c.destroy()});
+meth('IsDescendantOf',(s,a)=>{for(let x=s.parent;x;x=x.parent)if(x===a)return true;return false});meth('IsAncestorOf',(s,d)=>{for(let x=d.parent;x;x=x.parent)if(x===s)return true;return false});
+meth('GetFullName',s=>s.path());
+meth('GetPropertyChangedSignal',(s,n)=>{if(!(n in s.p)&&n!=='Parent'&&!n.startsWith('Absolute'))throw new LuaError(n+" is not a valid property name.");return s.psig[n]||(s.psig[n]=new Signal())});
+meth('SetAttribute',(s,k,v)=>{s.attrs.set(k,v);s.asig?.[k]?.fire()});meth('GetAttribute',(s,k)=>[s.attrs.get(k)]);
+meth('GetAttributes',s=>{const t=new Table();s.attrs.forEach((v,k)=>t.put(k,v));return t});meth('GetAttributeChangedSignal',(s,k)=>{s.asig=s.asig||{};return s.asig[k]||(s.asig[k]=new Signal())});
+meth('CaptureFocus',s=>{later(0,()=>{layoutNow();s.input?.focus()})},['TextBox']);meth('ReleaseFocus',s=>{s.input?.blur()},['TextBox']);meth('IsFocused',s=>document.activeElement===s.input,['TextBox']);
+meth('Play',s=>{},['Sound']);meth('Stop',s=>{},['Sound']);
+meth('Fire',(s,...a)=>{s.sig('Event').fire(...a)},['BindableEvent']);
+meth('FireServer',(s,...a)=>{HOST.log('info','FireServer('+s.p.Name+') '+a.map(R.str).join(', '))},['RemoteEvent']);
+meth('TweenPosition',(s,pos,dir,style,t,ov,cb)=>{tween(s,new TweenInfoT({Time:t??1,EasingStyle:style||E('EasingStyle','Quad'),EasingDirection:dir||E('EasingDirection','Out')}),{Position:pos},cb);return true},GUIOBJ);
+meth('TweenSize',(s,size,dir,style,t,ov,cb)=>{tween(s,new TweenInfoT({Time:t??1,EasingStyle:style||E('EasingStyle','Quad'),EasingDirection:dir||E('EasingDirection','Out')}),{Size:size},cb);return true},GUIOBJ);
+meth('TweenSizeAndPosition',(s,size,pos,dir,style,t)=>{tween(s,new TweenInfoT({Time:t??1,EasingStyle:style||E('EasingStyle','Quad'),EasingDirection:dir||E('EasingDirection','Out')}),{Size:size,Position:pos});return true},GUIOBJ);
+meth('GetService',(s,n)=>{if(!services[n])throw new LuaError("'"+n+"' is not a valid Service name (or isn't simulated)");return services[n]},['DataModel']);
+meth('IsLoaded',()=>true,['DataModel']);
+meth('HttpGet',()=>{throw new LuaError("HttpGet can't run in the simulator (no internet). Paste the library's source into the editor instead.")},['DataModel']);
+meth('HttpGetAsync',METHODS.HttpGet.f,['DataModel']);
+
+/* ---------- tweens ---------- */
+const tweens=new Set();
+function ease(style,dir,t){
+  const In={Linear:x=>x,Sine:x=>1-Math.cos(x*Math.PI/2),Quad:x=>x*x,Cubic:x=>x**3,Quart:x=>x**4,Quint:x=>x**5,Exponential:x=>x?2**(10*x-10):0,Circular:x=>1-Math.sqrt(1-x*x),Back:x=>2.70158*x**3-1.70158*x*x,
+    Elastic:x=>x===0||x===1?x:-(2**(10*x-10))*Math.sin((x*10-10.75)*2.0944),Bounce:x=>{let y=1-x;const n=7.5625,d=2.75;const o=y<1/d?n*y*y:y<2/d?n*(y-=1.5/d)*y+.75:y<2.5/d?n*(y-=2.25/d)*y+.9375:n*(y-=2.625/d)*y+.984375;return 1-o}}[style]||(x=>x);
+  if(style==='Linear')return t;
+  if(dir==='In')return In(t);if(dir==='InOut')return t<.5?In(2*t)/2:1-In(2-2*t)/2;return 1-In(1-t);
+}
+function tween(inst,info,goals,cb){
+  const tw={inst,info:info.f,goals,completed:new Signal(),state:'Begin'};
+  for(const k in goals){if(!(k in inst.p))throw new LuaError("TweenService:Create no property named '"+k+"' for object '"+inst.p.Name+"'")}
+  tw.play=()=>{for(const o of tweens)if(o.inst===inst&&o!==tw&&Object.keys(o.goals).some(k=>k in goals)){tweens.delete(o);o.completed.fire(E('PlaybackState','Cancelled'))}
+    tw.from={};for(const k in goals)tw.from[k]=inst.p[k];tw.start=performance.now()+(tw.info.DelayTime||0)*1000;tw.cb=cb;tweens.add(tw)};
+  if(cb!==undefined||arguments.length>3)tw.play();
+  return tw;
+}
+function stepTweens(now){
+  for(const tw of[...tweens]){
+    const i=tw.info,dur=Math.max(i.Time,1e-3);let e=(now-tw.start)/1000;if(e<0)continue;
+    const reps=i.RepeatCount<0?Infinity:(i.RepeatCount||0)+1,leg=dur*(i.Reverses?2:1),done=e>=leg*reps;
+    let t=done?1:(e%leg)/dur;if(done&&i.Reverses)t=0;else if(t>1)t=2-t;
+    const a=ease(i.EasingStyle.name,i.EasingDirection.name,t);
+    for(const k in tw.goals){const f=tw.from[k],g=tw.goals[k];tw.inst.lset(k,typeof g==='number'?f+(g-f)*a:g&&g.lerp?f.lerp(g,a):t>=1?g:f)}
+    if(done){tweens.delete(tw);tw.completed.fire(E('PlaybackState','Completed'));tw.cb&&spawn(tw.cb,[E('TweenStatus','Completed')])}
+  }
+}
+
+/* ---------- world ---------- */
+let mouse={x:0,y:0};const heldKeys=new Set();
+function world(){
+  services={};const game=new Inst('DataModel','Game');
+  const svc=(cls,extra={},events=[])=>{const s=new Inst(cls,cls);s.svc=extra;s.events=events;s.setParent(game);services[cls]=s;return s};
+  const ws=svc('Workspace');const cam=new Inst('Camera');cam.svc={ViewportSize:v2(SCREEN.w,SCREEN.h),CFrame:undefined,FieldOfView:70};cam.setParent(ws);ws.svc={CurrentCamera:cam,Gravity:196.2};
+  const players=svc('Players',{},['PlayerAdded','PlayerRemoving']);
+  const me=new Inst('Player','SimPlayer');me.svc={DisplayName:'Sim Player',UserId:1,Character:undefined,AccountAge:100};me.events=['CharacterAdded','Chatted'];me.setParent(players);
+  const pg=new Inst('PlayerGui');pg.setParent(me);
+  const mouseObj={typeName:'Instance',evs:{},lget(k){if(k==='X')return mouse.x;if(k==='Y')return mouse.y;if(k==='ViewSizeX')return SCREEN.w;if(k==='ViewSizeY')return SCREEN.h;if(k==='Target')return;return this.evs[k]||(this.evs[k]=new Signal())},lset(){},toString:()=>'Mouse'};
+  meth('GetMouse',()=>mouseObj,['Player']);meth('GetPlayers',s=>list(s.children),['Players']);
+  players.svc={LocalPlayer:me};
+  const core=svc('CoreGui');
+  const uis=svc('UserInputService',{MouseEnabled:true,TouchEnabled:false,KeyboardEnabled:true,GamepadEnabled:false,MouseBehavior:E('MouseBehavior','Default'),MouseIconEnabled:true},['InputBegan','InputChanged','InputEnded','TextBoxFocused','TextBoxFocusReleased','JumpRequest','WindowFocused']);
+  meth('GetMouseLocation',()=>v2(mouse.x,mouse.y),['UserInputService']);
+  meth('IsKeyDown',(s,k)=>heldKeys.has(k.name),['UserInputService']);meth('IsMouseButtonPressed',(s,k)=>heldKeys.has(k.name),['UserInputService']);meth('GetFocusedTextBox',()=>[undefined],['UserInputService']);
+  const rs=svc('RunService',{},['Heartbeat','RenderStepped','Stepped','PreRender','PreSimulation','PostSimulation']);
+  meth('IsStudio',()=>false,['RunService']);meth('IsClient',()=>true,['RunService']);meth('IsServer',()=>false,['RunService']);
+  meth('BindToRenderStep',(s,n,pr,f)=>{s.binds=s.binds||{};s.binds[n]=f},['RunService']);meth('UnbindFromRenderStep',(s,n)=>{delete s.binds?.[n]},['RunService']);
+  svc('TweenService');
+  meth('Create',(s,inst,info,goals)=>{need(inst);const g={};goals.m.forEach((v,k)=>g[k]=v);const tw=tween(inst,info,g);
+    return{typeName:'Instance',toString:()=>'Tween',lset(){},lget(k){if(k==='Play')return()=>tw.play();if(k==='Cancel'||k==='Pause')return()=>{tweens.delete(tw)};if(k==='Completed')return tw.completed;throw new LuaError(k+" is not a valid member of Tween")}}},['TweenService']);
+  meth('GetValue',(s,a,st,d)=>ease(st.name,d.name,a),['TweenService']);
+  svc('HttpService');meth('JSONEncode',(s,v)=>{const c=x=>x instanceof Table?(x.n&&x.n===x.m.size?Array.from({length:x.n},(_,i)=>c(x.raw(i+1))):Object.fromEntries([...x.m].map(([k,v])=>[k,c(v)]))):x;return JSON.stringify(c(v))},['HttpService']);
+  meth('JSONDecode',(s,j)=>{const c=x=>Array.isArray(x)?list(x.map(c)):x&&typeof x==='object'?dict(Object.fromEntries(Object.entries(x).map(([k,v])=>[k,c(v)]))):x===null?undefined:x;return c(JSON.parse(j))},['HttpService']);
+  meth('GenerateGUID',()=>crypto.randomUUID?crypto.randomUUID():String(Math.random()),['HttpService']);
+  svc('TextService');meth('GetTextSize',(s,text,size,font,frame)=>{const m=measure({p:{Text:text,Font:font}},size,frame.f.X);return v2(m.w,m.h)},['TextService']);
+  svc('GuiService');meth('GetGuiInset',()=>[v2(0,0),v2(0,0)],['GuiService']);
+  svc('StarterGui');meth('SetCore',(s,n,t)=>{if(n==='SendNotification')HOST.toast(R.str(t.raw('Title')),R.str(t.raw('Text')),t.raw('Duration'))},['StarterGui']);meth('SetCoreGuiEnabled',()=>{},['StarterGui']);
+  svc('ReplicatedStorage');svc('Lighting');svc('SoundService');svc('ContextActionService');svc('MarketplaceService');
+  roots={game,pg,core,uis,rs,mouseObj,ws};
+  R.G.set('game',game);R.G.set('workspace',ws);R.G.set('Workspace',ws);R.G.set('script',new Inst('LocalScript'));
+  R.G.set('gethui',()=>core);R.G.set('identifyexecutor',()=>['UISim','1.0']);R.G.set('setclipboard',s=>{HOST.log('info','setclipboard: '+R.str(s))});
+}
+function datalib(){
+  const set=(n,o)=>R.G.set(n,dict(o));
+  set('Instance',{new:(c,parent)=>{if(!CREATABLE.includes(c))throw new LuaError('Unable to create an Instance of type "'+c+'"');const i=new Inst(c);if(parent)i.setParent(parent);return i}});
+  set('UDim2',{new:(a,b,c,d)=>a instanceof UDim?new UDim2(mk2(a,b)):udim2(a,b,c,d),fromScale:(x=0,y=0)=>udim2(x,0,y,0),fromOffset:(x=0,y=0)=>udim2(0,x,0,y)});
+  set('UDim',{new:udim});set('Vector2',{new:v2,zero:v2(),one:v2(1,1)});set('Vector3',{new:v3,zero:v3(),one:v3(1,1,1)});
+  set('Color3',{new:col,fromRGB:rgb,fromHSV:hsv,toHSV:c=>Color3.prototype.methods.ToHSV(c),fromHex:h=>{h=h.replace('#','');if(h.length===3)h=[...h].map(x=>x+x).join('');return rgb(...[0,2,4].map(i=>parseInt(h.substr(i,2),16)))}});
+  set('ColorSequence',{new:(a,b)=>seq(Seq,a,b)});set('NumberSequence',{new:(a,b)=>seq(NSeq,a,b)});
+  set('ColorSequenceKeypoint',{new:(t,v)=>new Key({Time:t,Value:v})});set('NumberSequenceKeypoint',{new:(t,v)=>new Key({Time:t,Value:v})});
+  set('TweenInfo',{new:(t=1,s,d,r=0,rev=false,delay=0)=>new TweenInfoT({Time:t,EasingStyle:s||E('EasingStyle','Quad'),EasingDirection:d||E('EasingDirection','Out'),RepeatCount:r,Reverses:rev,DelayTime:delay})});
+  set('Rect',{new:(a,b,c,d)=>new RectT({Min:v2(a,b),Max:v2(c,d)})});
+  const font=(f,w,s)=>new FontT({Family:f,Weight:w||E('FontWeight','Regular'),Style:s||E('FontStyle','Normal')});
+  set('Font',{new:font,fromEnum:e=>font(e.name,/Bold|Black/.test(e.name)?E('FontWeight','Bold'):undefined),fromName:font,fromId:i=>font(String(i))});
+  R.G.set('Enum',EnumRoot);
+}
+/* ---------- layout + rendering ---------- */
+const mctx=document.createElement('canvas').getContext('2d');
+function fontOf(i){
+  const f=i.p.FontFace?i.p.FontFace.f:null,n=f?String(f.Family)+f.Weight.name:(i.p.Font?i.p.Font.name:'SourceSans');
+  const weight=/Black|Heavy|ExtraBold/.test(n)?900:/SemiBold|Medium|Semibold/.test(n)?600:/Bold/.test(n)?700:/Light|Thin/.test(n)?300:400;
+  const fam=/Code|RobotoMono/.test(n)?'ui-monospace,Menlo,Consolas,monospace':/Gotham|BuilderSans|Montserrat/.test(n)?'Montserrat,system-ui,sans-serif':/Fredoka|Cartoon|Luckiest|Bangers|Comic/.test(n)?'Fredoka,"Comic Sans MS",system-ui,sans-serif':/Merriweather|Antique|Garamond|Bodoni/.test(n)?'Georgia,serif':'"Source Sans 3","Source Sans Pro",system-ui,sans-serif';
+  return{weight,fam,italic:/Italic/.test(n)};
+}
+const plain=i=>{const t=String(i.p.Text||i.p.PlaceholderText||'');return i.p.RichText?t.replace(/<br\s*\/?>/g,'\n').replace(/<[^>]*>/g,''):t};
+function measure(i,size,maxW){
+  const f=fontOf(i);mctx.font=`${f.weight} ${size}px ${f.fam}`;let w=0,lines=0;
+  for(const para of plain(i).split('\n')){let cur='';for(const word of para.split(/(\s+)/)){const t=cur+word;if(maxW>0&&cur&&mctx.measureText(t).width>maxW){w=Math.max(w,mctx.measureText(cur).width);lines++;cur=word.trimStart()}else cur=t}w=Math.max(w,mctx.measureText(cur).width);lines++}
+  return{w:Math.ceil(w),h:Math.ceil(lines*size*(i.p.LineHeight||1)*1.15),lines};
+}
+function scaledSize(i,w,h){
+  const c=i.children.find(x=>x.cls==='UITextSizeConstraint');let lo=c?c.p.MinTextSize:1,hi=c?c.p.MaxTextSize:100;
+  while(lo<hi){const m=Math.ceil((lo+hi)/2),r=measure(i,m,w);if(r.w<=w&&r.h<=h+1)lo=m;else hi=m-1}return lo;
+}
+const child=(i,c)=>i.children.find(x=>x.cls===c);
+const guiKids=i=>i.children.filter(c=>GUIOBJ.includes(c.cls));
+const ud=(u,base)=>u.f.Scale*base+u.f.Offset;
+function sizeOf(i,pw,ph){
+  const s=i.p.Size.f;let bx=pw,by=ph;const sc=i.p.SizeConstraint.name;if(sc==='RelativeXX')by=pw;if(sc==='RelativeYY')bx=ph;
+  let w=ud(s.X,bx),h=ud(s.Y,by);
+  const au=i.p.AutomaticSize.name;
+  if(au!=='None'){
+    const pad=padOf(i,w,h);
+    let ex={w:0,h:0};
+    if(/^Text/.test(i.cls))ex=measure(i,i.p.TextSize,i.p.TextWrapped&&!au.includes('X')?w-pad.l-pad.r:0);
+    const c=arrange(i,Math.max(w-pad.l-pad.r,0),Math.max(h-pad.t-pad.b,0));
+    if(au.includes('X'))w=Math.max(w,Math.max(c.w,ex.w)+pad.l+pad.r);
+    if(au.includes('Y'))h=Math.max(h,Math.max(c.h,ex.h)+pad.t+pad.b);
+  }
+  const ar=child(i,'UIAspectRatioConstraint');
+  if(ar&&ar.p.AspectRatio>0){const r=ar.p.AspectRatio;if(w/r<=h||!h)h=w/r;else w=h*r}
+  const z=child(i,'UISizeConstraint');
+  if(z){w=Math.min(Math.max(w,z.p.MinSize.f.X),z.p.MaxSize.f.X);h=Math.min(Math.max(h,z.p.MinSize.f.Y),z.p.MaxSize.f.Y)}
+  return{w:Math.max(w,0),h:Math.max(h,0)};
+}
+function padOf(i,w,h){const p=child(i,'UIPadding');return p?{l:ud(p.p.PaddingLeft,w),r:ud(p.p.PaddingRight,w),t:ud(p.p.PaddingTop,h),b:ud(p.p.PaddingBottom,h)}:{l:0,r:0,t:0,b:0}}
+/* computes each child's box (relative to the content area) and returns content extents */
+function arrange(i,w,h){
+  const kids=guiKids(i),list_=child(i,'UIListLayout'),grid=child(i,'UIGridLayout'),L=list_||grid;
+  let W=0,H=0;
+  if(L){
+    const items=kids.filter(c=>c.p.Visible),byName=L.p.SortOrder.name==='Name';
+    items.sort((a,b)=>byName?a.p.Name.localeCompare(b.p.Name):a.p.LayoutOrder-b.p.LayoutOrder);
+    const horiz=L.p.FillDirection.name==='Horizontal',ha=L.p.HorizontalAlignment.name,va=L.p.VerticalAlignment.name;
+    const fx=ha==='Center'?.5:ha==='Right'?1:0,fy=va==='Center'?.5:va==='Bottom'?1:0;
+    if(grid){
+      const cw=ud(L.p.CellSize.f.X,w),ch=ud(L.p.CellSize.f.Y,h),px=ud(L.p.CellPadding.f.X,w),py=ud(L.p.CellPadding.f.Y,h);
+      let per=Math.max(1,Math.floor(((horiz?w+px:h+py)+.5)/((horiz?cw+px:ch+py)||1)));if(L.p.FillDirectionMaxCells>0)per=Math.min(per,L.p.FillDirectionMaxCells);
+      const lines=Math.ceil(items.length/per),a=Math.min(per,items.length),cols=horiz?a:lines,rows=horiz?lines:a;
+      W=Math.max(cols*(cw+px)-px,0);H=Math.max(rows*(ch+py)-py,0);
+      items.forEach((c,n)=>{const col_=horiz?n%per:Math.floor(n/per),row=horiz?Math.floor(n/per):n%per;c.box={x:(w-W)*fx+col_*(cw+px),y:(h-H)*fy+row*(ch+py),w:cw,h:ch}});
+    }else{
+      const gap=ud(L.p.Padding,horiz?w:h),sizes=items.map(c=>sizeOf(c,w,h));
+      const main=sizes.reduce((s,z)=>s+(horiz?z.w:z.h),0)+gap*Math.max(items.length-1,0),cross=Math.max(0,...sizes.map(z=>horiz?z.h:z.w));
+      W=horiz?main:cross;H=horiz?cross:main;
+      let at=horiz?(w-main)*fx:(h-main)*fy;
+      items.forEach((c,n)=>{const z=sizes[n];c.box=horiz?{x:at,y:(h-z.h)*fy,...z}:{x:(w-z.w)*fx,y:at,...z};at+=(horiz?z.w:z.h)+gap});
+    }
+    L.content={w:W,h:H};
+  }
+  for(const c of kids){
+    if(L&&c.p.Visible)continue;
+    const z=sizeOf(c,w,h),a=c.p.AnchorPoint.f,x=ud(c.p.Position.f.X,w)-a.X*z.w,y=ud(c.p.Position.f.Y,h)-a.Y*z.h;
+    c.box={x,y,...z};if(c.p.Visible){W=Math.max(W,x+z.w);H=Math.max(H,y+z.h)}
+  }
+  return{w:W,h:H};
+}
+function layoutInside(i,ax,ay){
+  const{w,h}=i.abs;const pad=padOf(i,w,h);
+  let cw=w,ch=h,sx=0,sy=0;
+  if(i.cls==='ScrollingFrame'){
+    const cs=i.p.CanvasSize.f;cw=Math.max(w,ud(cs.X,w));ch=Math.max(h,ud(cs.Y,h));
+    const auto=i.p.AutomaticCanvasSize.name;
+    if(auto!=='None'){const e=arrange(i,cw-pad.l-pad.r,ch-pad.t-pad.b);if(auto.includes('X'))cw=Math.max(cw,e.w+pad.l+pad.r);if(auto.includes('Y'))ch=Math.max(ch,e.h+pad.t+pad.b)}
+    i.canvas={w:cw,h:ch};sx=i.p.CanvasPosition.f.X;sy=i.p.CanvasPosition.f.Y;
+  }
+  arrange(i,Math.max(cw-pad.l-pad.r,0),Math.max(ch-pad.t-pad.b,0));
+  for(const c of guiKids(i)){const b=c.box;c.rel={x:b.x+pad.l,y:b.y+pad.t};c.abs={x:ax+c.rel.x-sx,y:ay+c.rel.y-sy,w:b.w,h:b.h};layoutInside(c,c.abs.x,c.abs.y)}
+  for(const c of i.children)if(c.cls==='Folder'){c.abs={x:ax,y:ay,w,h};layoutInside(c,ax,ay)}
+}
+const screens=()=>[roots.pg,roots.core].flatMap(r=>r?r.descendants().filter(x=>x.cls==='ScreenGui'):[]);
+let layoutStale=()=>dirty,laying=false;
+function layoutNow(){
+  if(!dirty||laying)return;laying=true;
+  try{for(const s of screens()){s.abs={x:0,y:0,w:SCREEN.w,h:SCREEN.h};layoutInside(s,0,0)}}finally{laying=false}
+}
+const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function rich(s){return esc(s).replace(/&lt;br\s*\/?&gt;/g,'<br>').replace(/&lt;(\/?)(b|i|u|s)&gt;/g,'<$1$2>')
+  .replace(/&lt;font (.*?)&gt;/g,(_,a)=>{a=a.replace(/&quot;/g,'"');const c=/color="(#[0-9a-fA-F]{3,8}|rgb\([\d, ]+\))"/.exec(a),z=/size="(\d+)"/.exec(a);return`<span style="${c?'color:'+c[1]+';':''}${z?'font-size:'+z[1]+'px':''}">`}).replace(/&lt;\/font&gt;/g,'</span>')}
+function gradient(g,base,alpha){
+  const t=keys(g.p.Transparency);const at=x=>{let a=t[0];for(const b of t){if(b.Time>=x){const u=b.Time===a.Time?0:(x-a.Time)/(b.Time-a.Time);return a.Value+(b.Value-a.Value)*u}a=b}return a.Value};
+  const stops=keys(g.p.Color).map(k=>`${css(col(k.Value.f.R*base.f.R,k.Value.f.G*base.f.G,k.Value.f.B*base.f.B),alpha*(1-at(k.Time)))} ${k.Time*100}%`);
+  return`linear-gradient(${90+g.p.Rotation}deg,${stops.join(',')})`;
+}
+function makeDom(i){
+  const el=document.createElement('div');el.className='g';el.inst=i;i.dom=el;
+  el.bg=el.appendChild(document.createElement('div'));el.bg.className='bg';
+  if(/^Text/.test(i.cls)){el.tx=el.appendChild(document.createElement('div'));el.tx.className='tx';el.sp=el.tx.appendChild(document.createElement(i.cls==='TextBox'?'textarea':'span'))}
+  el.kids=el.appendChild(document.createElement('div'));el.kids.className='kids';
+  if(i.cls==='TextBox'){
+    const inp=el.sp;i.input=inp;inp.rows=1;inp.spellcheck=false;
+    inp.addEventListener('focus',()=>{if(i.p.ClearTextOnFocus){inp.value='';i.lset('Text','')}i.fire('Focused');services.UserInputService.fire('TextBoxFocused',i)});
+    inp.addEventListener('input',()=>i.lset('Text',inp.value));
+    inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!i.p.MultiLine){e.preventDefault();i.enter=true;inp.blur()}});
+    inp.addEventListener('blur',()=>{i.fire('FocusLost',!!i.enter);i.enter=false;services.UserInputService.fire('TextBoxFocusReleased',i)});
+  }
+  if(i.cls==='ScrollingFrame'){el.sizer=el.kids.appendChild(document.createElement('div'));el.sizer.className='sizer';el.kids.classList.add('scroll');el.kids.addEventListener('scroll',()=>{const p=v2(el.kids.scrollLeft,el.kids.scrollTop);if(!p.equals(i.p.CanvasPosition))i.lset('CanvasPosition',p)})}
+  bind(el,i);return el;
+}
+function paint(i,host,z){
+  const el=i.dom||makeDom(i),p=i.p,{w,h}=i.abs,s=el.style;
+  if(el.parentNode!==host)host.appendChild(el);
+  s.display=p.Visible?'':'none';if(!p.Visible)return el;
+  s.left=i.rel.x+'px';s.top=i.rel.y+'px';s.width=w+'px';s.height=h+'px';s.zIndex=p.ZIndex;
+  const sc=child(i,'UIScale'),a=p.AnchorPoint.f;s.transformOrigin=`${a.X*100}% ${a.Y*100}%`;
+  s.transform=(sc?`scale(${sc.p.Scale}) `:'')+(p.Rotation?`rotate(${p.Rotation}deg)`:'');if(p.Rotation)s.transformOrigin='50% 50%';
+  s.opacity=i.cls==='CanvasGroup'?1-p.GroupTransparency:'';
+  const corner=child(i,'UICorner'),rad=corner?Math.min(ud(corner.p.CornerRadius,Math.min(w,h)),Math.min(w,h)/2)+'px':'0';
+  s.borderRadius=rad;const bg=el.bg.style;bg.borderRadius=rad;
+  const alpha=1-p.BackgroundTransparency,grad=child(i,'UIGradient');
+  let color=p.BackgroundColor3;
+  if(p.AutoButtonColor&&i.hover){const k=i.down?.7:.85;color=col(color.f.R*k,color.f.G*k,color.f.B*k)}
+  bg.background=grad&&grad.p.Enabled?gradient(grad,color,alpha):css(color,alpha);
+  const stroke=i.children.find(c=>c.cls==='UIStroke'&&c.p.Enabled&&!(el.tx&&c.p.ApplyStrokeMode.name==='Contextual'));
+  const shadows=[];
+  if(stroke)shadows.push(`0 0 0 ${stroke.p.Thickness}px ${css(stroke.p.Color,1-stroke.p.Transparency)}`);
+  else if(p.BorderSizePixel>0&&!corner&&alpha>0)shadows.push(`0 0 0 ${p.BorderSizePixel}px ${css(p.BorderColor3,alpha)}`);
+  bg.boxShadow=shadows.join(',');
+  const clip=p.ClipsDescendants;el.kids.style.overflow=i.cls==='ScrollingFrame'?'auto':clip?'hidden':'visible';el.kids.style.borderRadius=clip?rad:'0';
+  if(el.tx){
+    const f=fontOf(i),pad=padOf(i,w,h),t=el.tx.style,sp=el.sp;
+    const size=p.TextScaled?scaledSize(i,w-pad.l-pad.r,h-pad.t-pad.b):p.TextSize;
+    t.left=pad.l+'px';t.top=pad.t+'px';t.width=Math.max(w-pad.l-pad.r,0)+'px';t.height=Math.max(h-pad.t-pad.b,0)+'px';
+    const xa=p.TextXAlignment.name,ya=p.TextYAlignment.name;
+    t.justifyContent=xa==='Left'?'flex-start':xa==='Right'?'flex-end':'center';t.alignItems=ya==='Top'?'flex-start':ya==='Bottom'?'flex-end':'center';
+    const q=sp.style;q.font=`${f.italic?'italic ':''}${f.weight} ${size}px/${1.15*p.LineHeight} ${f.fam}`;q.textAlign=xa.toLowerCase();
+    q.color=css(p.TextColor3,1-p.TextTransparency);
+    const ts=i.children.find(c=>c.cls==='UIStroke'&&c.p.Enabled&&c.p.ApplyStrokeMode.name==='Contextual');
+    q.webkitTextStroke=ts?`${ts.p.Thickness}px ${css(ts.p.Color,1-ts.p.Transparency)}`:'';q.paintOrder='stroke fill';
+    q.textShadow=p.TextStrokeTransparency<1?[[1,0],[-1,0],[0,1],[0,-1]].map(([x,y])=>`${x}px ${y}px ${css(p.TextStrokeColor3,1-p.TextStrokeTransparency)}`).join(','):'';
+    const wrap=p.TextWrapped||p.TextScaled;q.whiteSpace=wrap?'pre-wrap':'pre';
+    const cut=p.TextTruncate.name!=='None';q.overflow=cut?'hidden':'';q.textOverflow=cut?'ellipsis':'';q.maxWidth=cut||wrap?'100%':'none';
+    if(i.cls==='TextBox'){if(sp.value!==p.Text)sp.value=p.Text;sp.placeholder=p.PlaceholderText;sp.readOnly=!p.TextEditable;sp.style.setProperty('--ph',css(p.PlaceholderColor3));q.width='100%';q.height=p.MultiLine?'100%':size*1.15*p.LineHeight+'px';q.whiteSpace=wrap?'pre-wrap':'pre'}
+    else{let txt=p.Text;if(p.MaxVisibleGraphemes>=0)txt=txt.slice(0,p.MaxVisibleGraphemes);const html=p.RichText?rich(txt):esc(txt);if(sp.html!==html){sp.innerHTML=html;sp.html=html}}
+  }
+  if(/^Image/.test(i.cls)){
+    bg.outline='';if(p.Image){const tint=css(p.ImageColor3,(1-p.ImageTransparency)*.35);bg.backgroundImage=`repeating-linear-gradient(45deg,${tint} 0 6px,transparent 6px 12px)`;el.title=p.Image}else el.title='';
+  }
+  if(i.cls==='ScrollingFrame'){
+    el.sizer.style.width=i.canvas.w+'px';el.sizer.style.height=i.canvas.h+'px';
+    el.kids.style.scrollbarWidth=p.ScrollBarThickness?'thin':'none';el.kids.style.scrollbarColor=css(p.ScrollBarImageColor3,1-p.ScrollBarImageTransparency)+' transparent';
+    const d=p.ScrollingDirection.name;el.kids.style.overflowX=d==='Y'||i.canvas.w<=w?'hidden':'auto';el.kids.style.overflowY=d==='X'||i.canvas.h<=h?'hidden':'auto';
+  }
+  paintKids(i,el.kids);
+  if(i.cls==='ScrollingFrame'){el.kids.scrollLeft=p.CanvasPosition.f.X;el.kids.scrollTop=p.CanvasPosition.f.Y}
+  return el;
+}
+function paintKids(i,host){
+  const want=[];
+  const walk=n=>{for(const c of n.children){if(GUIOBJ.includes(c.cls))want.push(paint(c,host));else if(c.cls==='Folder')walk(c)}};
+  walk(i);
+  for(const e of[...host.children])if(e.inst&&!want.includes(e))e.remove();
+}
+function render(screenEl){
+  if(!dirty)return;layoutNow();dirty=false;
+  const want=[];
+  for(const s of screens()){
+    if(!s.dom){s.dom=document.createElement('div');s.dom.className='sg';s.dom.inst=s}
+    s.dom.style.display=s.p.Enabled?'':'none';s.dom.style.zIndex=s.p.DisplayOrder+10;
+    if(s.dom.parentNode!==screenEl)screenEl.appendChild(s.dom);
+    paintKids(s,s.dom);want.push(s.dom);
+  }
+  for(const e of[...screenEl.children])if(e.classList.contains('sg')&&!want.includes(e))e.remove();
+}
+
+/* ---------- input ---------- */
+function inputObject(type,key){
+  const io={typeName:'InputObject',type,state:'Begin',key,pos:v3(mouse.x,mouse.y,0),delta:v3(),changed:new Signal(),toString:()=>'InputObject',lset(){},
+    lget(k){if(k==='UserInputType')return E('UserInputType',this.type);if(k==='UserInputState')return E('UserInputState',this.state);if(k==='Position')return this.pos;if(k==='Delta')return this.delta;if(k==='KeyCode')return E('KeyCode',this.key||'Unknown');if(k==='Changed')return this.changed;if(k==='GetPropertyChangedSignal')return()=>this.changed;throw new LuaError(k+" is not a valid member of InputObject")}};
+  return io;
+}
+let press=null,drag=null;
+const blocked=i=>i.p.Interactable===false;
+function bind(el,i){
+  const button=/Button$/.test(i.cls);
+  el.addEventListener('pointerenter',()=>{i.hover=true;markDirty();i.fire('MouseEnter',mouse.x,mouse.y)});
+  el.addEventListener('pointerleave',()=>{i.hover=false;i.down=false;markDirty();i.fire('MouseLeave',mouse.x,mouse.y)});
+  el.addEventListener('pointerdown',e=>{
+    if(blocked(i))return;
+    setMouse(e);
+    if(!press.items.length){press.sunk=button||i.cls==='TextBox'||i.p.Active}
+    press.items.push(i);i.fire('InputBegan',press.io);
+    if(button&&!press.button){press.button=i;i.down=true;markDirty();i.fire(e.button===2?'MouseButton2Down':'MouseButton1Down',mouse.x,mouse.y)}
+    if(i.p.Draggable&&i.p.Active&&!drag)drag={i,from:{...mouse},pos:i.p.Position};
+  });
+  el.addEventListener('pointerup',e=>{
+    if(!button||!press||press.button!==i)return;setMouse(e);
+    if(e.button===2){i.fire('MouseButton2Up',mouse.x,mouse.y);i.fire('MouseButton2Click')}
+    else{i.fire('MouseButton1Up',mouse.x,mouse.y);if(Math.hypot(mouse.x-press.x,mouse.y-press.y)<12){i.fire('MouseButton1Click');i.fire('Activated',press.io,1)}}
+  });
+}
+let screenBox=()=>({left:0,top:0,width:SCREEN.w,height:SCREEN.h});
+function setMouse(e){const r=screenBox();mouse={x:Math.round((e.clientX-r.left)*SCREEN.w/r.width),y:Math.round((e.clientY-r.top)*SCREEN.h/r.height)}}
+function wireInput(screen){
+  screenBox=()=>screen.getBoundingClientRect();
+  const uis=()=>services.UserInputService,type=e=>e.pointerType==='touch'?'Touch':e.button===2?'MouseButton2':'MouseButton1';
+  screen.addEventListener('pointerdown',e=>{setMouse(e);const t=type(e);press={io:inputObject(t),items:[],x:mouse.x,y:mouse.y,button:null,sunk:false};heldKeys.add(t);if(e.target.tagName!=='TEXTAREA'&&document.activeElement?.tagName==='TEXTAREA')document.activeElement.blur()},true);
+  screen.addEventListener('pointerdown',e=>{if(!press)return;uis().fire('InputBegan',press.io,press.sunk);roots.mouseObj.lget('Button1Down').fire();if(e.target.hasPointerCapture?.(e.pointerId))e.target.releasePointerCapture(e.pointerId)});
+  window.addEventListener('pointermove',e=>{
+    if(!press&&!screen.contains(e.target))return;
+    const old=mouse;setMouse(e);
+    const io=inputObject(e.pointerType==='touch'?'Touch':'MouseMovement');io.state='Change';io.delta=v3(mouse.x-old.x,mouse.y-old.y,0);
+    if(press){press.io.pos=io.pos;press.io.state='Change';press.io.changed.fire('Position')}
+    uis().fire('InputChanged',io,false);roots.mouseObj.lget('Move').fire();
+    let el=e.target.closest?.('.g');while(el){el.inst.fire('InputChanged',io);el.inst.fire('MouseMoved',mouse.x,mouse.y);el=el.parentElement.closest('.g')}
+    if(press&&!drag&&e.pointerType==='touch'){const sf=press.items.find(x=>x.cls==='ScrollingFrame'&&x.p.ScrollingEnabled);if(sf&&Math.hypot(mouse.x-press.x,mouse.y-press.y)>8){press.button=null;sf.dom.kids.scrollLeft-=mouse.x-old.x;sf.dom.kids.scrollTop-=mouse.y-old.y}}
+    if(drag){const p=drag.pos.f;drag.i.lset('Position',udim2(p.X.f.Scale,p.X.f.Offset+mouse.x-drag.from.x,p.Y.f.Scale,p.Y.f.Offset+mouse.y-drag.from.y))}
+  });
+  const end=e=>{if(!press)return;setMouse(e);const pr=press;press=null;drag=null;heldKeys.delete(pr.io.type);
+    pr.io.pos=v3(mouse.x,mouse.y,0);pr.io.state='End';pr.io.changed.fire('UserInputState');
+    for(const i of pr.items){i.fire('InputEnded',pr.io);i.down=false}markDirty();uis().fire('InputEnded',pr.io,pr.sunk);roots.mouseObj.lget('Button1Up').fire()};
+  window.addEventListener('pointerup',end);window.addEventListener('pointercancel',end);
+  screen.addEventListener('contextmenu',e=>e.preventDefault());
+  const names={' ':'Space',Control:'LeftControl',Shift:'LeftShift',Alt:'LeftAlt',Enter:'Return',Escape:'Escape',Tab:'Tab',Backspace:'Backspace',Insert:'Insert',Delete:'Delete',ArrowUp:'Up',ArrowDown:'Down',ArrowLeft:'Left',ArrowRight:'Right',Home:'Home',End:'End'};
+  const digits=['Zero','One','Two','Three','Four','Five','Six','Seven','Eight','Nine'];
+  const keyName=e=>e.code==='ShiftRight'?'RightShift':e.code==='ControlRight'?'RightControl':names[e.key]||(/^Digit\d$/.test(e.code)?digits[e.code[5]]:/^Key[A-Z]$/.test(e.code)?e.code[3]:/^F\d+$/.test(e.key)?e.key:'Unknown');
+  const key=(e,down)=>{if(e.target.closest?.('#editor'))return;const k=keyName(e);down?heldKeys.add(k):heldKeys.delete(k);if(down&&e.repeat)return;
+    const io=inputObject('Keyboard',k);io.state=down?'Begin':'End';uis().fire(down?'InputBegan':'InputEnded',io,e.target.tagName==='TEXTAREA');
+    if(down){roots.mouseObj.lget('KeyDown').fire(k.length===1?k.toLowerCase():'')}};
+  window.addEventListener('keydown',e=>key(e,true));window.addEventListener('keyup',e=>key(e,false));
+}
+/* ---------- app ---------- */
+const $=id=>document.getElementById(id);
+const EXAMPLES={
+'Hub menu':`-- Draggable hub with toggle buttons. Drag the title bar.
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UIS = game:GetService("UserInputService")
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "MyHub"
+gui.Parent = game:GetService("CoreGui")
+
+local function corner(obj, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 8)
+    c.Parent = obj
+end
+
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(360, 250)
+main.Position = UDim2.fromScale(0.5, 0.5)
+main.AnchorPoint = Vector2.new(0.5, 0.5)
+main.BackgroundColor3 = Color3.fromRGB(28, 30, 38)
+main.Parent = gui
+corner(main, 12)
+
+local bar = Instance.new("TextLabel")
+bar.Size = UDim2.new(1, 0, 0, 36)
+bar.BackgroundTransparency = 1
+bar.Font = Enum.Font.GothamBold
+bar.TextSize = 16
+bar.TextColor3 = Color3.new(1, 1, 1)
+bar.Text = "My Hub"
+bar.Parent = main
+
+local list = Instance.new("ScrollingFrame")
+list.Position = UDim2.fromOffset(10, 42)
+list.Size = UDim2.new(1, -20, 1, -52)
+list.BackgroundTransparency = 1
+list.CanvasSize = UDim2.new()
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.ScrollBarThickness = 4
+list.Parent = main
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 6)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent = list
+
+local toggles = {}
+for i, name in ipairs({"Auto Farm", "ESP", "Speed Boost", "Infinite Jump", "Night Mode", "Notify"}) do
+    local b = Instance.new("TextButton")
+    b.LayoutOrder = i
+    b.Size = UDim2.new(1, -8, 0, 36)
+    b.BackgroundColor3 = Color3.fromRGB(45, 48, 60)
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.Gotham
+    b.TextSize = 14
+    b.Text = \`{name}: OFF\`
+    b.Parent = list
+    corner(b)
+
+    b.MouseButton1Click:Connect(function()
+        toggles[name] = not toggles[name]
+        b.Text = \`{name}: {if toggles[name] then "ON" else "OFF"}\`
+        TweenService:Create(b, TweenInfo.new(0.2), {
+            BackgroundColor3 = toggles[name] and Color3.fromRGB(60, 140, 90) or Color3.fromRGB(45, 48, 60)
+        }):Play()
+        print(name, toggles[name])
+    end)
+end
+
+local dragging, start, startPos = false, nil, nil
+bar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging, start, startPos = true, input.Position, main.Position
+    end
+end)
+UIS.InputChanged:Connect(function(input)
+    if dragging then
+        local d = input.Position - start
+        main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end
+end)
+UIS.InputEnded:Connect(function() dragging = false end)`,
+'Loading bar':`local gui = Instance.new("ScreenGui", game.CoreGui)
+
+local back = Instance.new("Frame", gui)
+back.Size = UDim2.new(0.5, 0, 0, 24)
+back.Position = UDim2.fromScale(0.25, 0.5)
+back.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+Instance.new("UICorner", back)
+
+local fill = Instance.new("Frame", back)
+fill.Size = UDim2.fromScale(0, 1)
+fill.BackgroundColor3 = Color3.new(1, 1, 1)
+Instance.new("UICorner", fill)
+local g = Instance.new("UIGradient", fill)
+g.Color = ColorSequence.new(Color3.fromRGB(80, 140, 255), Color3.fromRGB(170, 90, 255))
+
+local label = Instance.new("TextLabel", gui)
+label.Size = UDim2.new(1, 0, 0, 30)
+label.Position = UDim2.new(0, 0, 0.5, -36)
+label.BackgroundTransparency = 1
+label.TextColor3 = Color3.new(1, 1, 1)
+label.TextStrokeTransparency = 0.3
+label.TextSize = 20
+
+for i = 0, 100, 2 do
+    fill.Size = UDim2.fromScale(i / 100, 1)
+    label.Text = "Loading " .. i .. "%"
+    task.wait(0.04)
+end
+label.Text = "Done!"
+task.wait(1)
+gui:Destroy()
+game:GetService("StarterGui"):SetCore("SendNotification", {Title = "Loaded", Text = "Welcome", Duration = 3})`,
+'Key system':`local gui = Instance.new("ScreenGui", game.Players.LocalPlayer.PlayerGui)
+local box = Instance.new("TextBox", gui)
+box.Size = UDim2.fromOffset(260, 40)
+box.Position = UDim2.new(0.5, -130, 0.5, -45)
+box.PlaceholderText = "Enter key (try 1234)"
+box.Text = ""
+box.TextSize = 16
+
+local btn = Instance.new("TextButton", gui)
+btn.Size = UDim2.fromOffset(260, 40)
+btn.Position = UDim2.new(0.5, -130, 0.5, 5)
+btn.BackgroundColor3 = Color3.fromRGB(70, 130, 255)
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.TextSize = 16
+btn.Text = "Submit"
+
+btn.Activated:Connect(function()
+    if box.Text == "1234" then
+        btn.Text = "Correct!"
+    else
+        btn.Text = "Wrong key"
+    end
+    task.wait(1)
+    btn.Text = "Submit"
+end)`};
+
+const HOST={
+  log(kind,text){const o=$('out'),d=document.createElement('div');d.className=kind;d.textContent=text;o.appendChild(d);while(o.children.length>300)o.firstChild.remove();o.scrollTop=o.scrollHeight},
+  toast(title,text,dur){const d=document.createElement('div');d.className='toast';const b=document.createElement('b');b.textContent=title;d.append(b,document.createElement('br'),text);$('toasts').appendChild(d);setTimeout(()=>d.remove(),(dur||5)*1000)}
+};
+function reset(){
+  generation++;timers.forEach(clearTimeout);timers.clear();tweens.clear();heldKeys.clear();press=drag=null;
+  $('screen').textContent='';$('toasts').textContent='';
+  stdlib();datalib();world();dirty=true;
+}
+function execute(src){
+  reset();
+  let chunk;
+  try{chunk=compile(src)}catch(e){HOST.log('err','Syntax error, line '+(e instanceof LuaError?e.value:e.message));return}
+  HOST.log('info','▶ executed');
+  spawn(function*(...a){return yield* chunk(R,...a)},[]);
+}
+function fit(){
+  const v=$('view'),s=$('screen'),k=Math.min(v.clientWidth/SCREEN.w,v.clientHeight/SCREEN.h);
+  Object.assign(s.style,{width:SCREEN.w+'px',height:SCREEN.h+'px',transform:`scale(${k})`,left:(v.clientWidth-SCREEN.w*k)/2+'px',top:(v.clientHeight-SCREEN.h*k)/2+'px'});
+}
+let lastTree=0,lastFrame=performance.now();
+function drawTree(){
+  const lines=[];const walk=(i,d)=>{if(lines.length>400)return;lines.push('  '.repeat(d)+i.p.Name+(i.p.Name!==i.cls?'  ['+i.cls+']':''));i.children.forEach(c=>walk(c,d+1))};
+  walk(roots.core,0);walk(roots.pg,0);const t=lines.join('\n');if($('tree').textContent!==t)$('tree').textContent=t;
+}
+function frame(now){
+  const dt=Math.min((now-lastFrame)/1000,.1);lastFrame=now;
+  try{
+    budgetStart=performance.now();
+    stepTweens(performance.now());
+    const rs=roots.rs;
+    rs.fire('Stepped',now/1000,dt);rs.fire('PreSimulation',dt);rs.fire('Heartbeat',dt);rs.fire('PostSimulation',dt);rs.fire('RenderStepped',dt);rs.fire('PreRender',dt);
+    for(const f of Object.values(rs.binds||{}))spawn(f,[dt]);
+    render($('screen'));
+    if(!$('tree').hidden&&now-lastTree>400){lastTree=now;drawTree()}
+  }catch(e){report(e)}
+  requestAnimationFrame(frame);
+}
+const save=()=>{try{localStorage.setItem('uisim.code',$('editor').value)}catch(e){}};
+for(const n in EXAMPLES)$('examples').add(new Option(n,n));
+$('examples').onchange=e=>{const n=e.target.value;if(n){$('editor').value=EXAMPLES[n];save();execute(EXAMPLES[n])}e.target.value=''};
+let saved;try{saved=localStorage.getItem('uisim.code')}catch(e){}
+$('editor').value=saved??EXAMPLES['Hub menu'];
+$('editor').addEventListener('input',save);
+$('editor').addEventListener('keydown',e=>{
+  if(e.key==='Tab'){e.preventDefault();e.target.setRangeText('    ',e.target.selectionStart,e.target.selectionEnd,'end');save()}
+  if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();execute(e.target.value)}
+});
+$('run').onclick=()=>execute($('editor').value);
+$('stop').onclick=()=>{reset();HOST.log('info','cleared')};
+$('clearOut').onclick=()=>$('out').textContent='';
+for(const[id,show]of[['tOut','out'],['tTree','tree']])$(id).onclick=()=>{$('out').hidden=show!=='out';$('tree').hidden=show!=='tree';$('tOut').setAttribute('aria-pressed',show==='out');$('tTree').setAttribute('aria-pressed',show==='tree');if(show==='tree')drawTree()};
+$('device').onchange=e=>{[SCREEN.w,SCREEN.h]=e.target.value.split('x').map(Number);fit();execute($('editor').value)};
+new ResizeObserver(fit).observe($('view'));
+wireInput($('screen'));
+execute($('editor').value);fit();requestAnimationFrame(frame);
+
+</script>
+</body>
+</html>
